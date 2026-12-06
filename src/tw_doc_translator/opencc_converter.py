@@ -33,15 +33,22 @@ class OpenCCLocalConverter:
         self.profile = profile or "s2twp"
         self.localization = localization or LocalizationOptions()
         self._cc = OpenCC(self.profile)
-        # 依原文長度降冪排序，避免短詞誤覆蓋長詞
+        # 依原文長度降冪排序，同時收錄「原詞」與「經 OpenCC 轉換後之詞」，
+        # 確保無論使用者在術語表填寫簡體（智能体）或繁體（智能體／智慧體）都能精準命中
         self._glossary_pairs: list[tuple[str, str]] = []
         if custom_glossary and custom_glossary.entries:
+            expanded: dict[str, str] = {}
+            for e in custom_glossary.entries:
+                src = e.source.strip()
+                tgt = e.target.strip()
+                if not src or not tgt:
+                    continue
+                expanded[src] = tgt
+                cc_src = self._cc.convert(src)
+                if cc_src and cc_src not in expanded:
+                    expanded[cc_src] = tgt
             self._glossary_pairs = sorted(
-                [
-                    (e.source.strip(), e.target.strip())
-                    for e in custom_glossary.entries
-                    if e.source.strip() and e.target.strip()
-                ],
+                expanded.items(),
                 key=lambda pair: len(pair[0]),
                 reverse=True,
             )
