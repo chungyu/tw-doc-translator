@@ -1,0 +1,16 @@
+.venv/
+.git/
+.pytest_cache/
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+data/
+books/
+.env
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+.tw_translator_web_jobs/

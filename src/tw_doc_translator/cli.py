@@ -1,0 +1,315 @@
+"""命令列介面（CLI）：支援單檔翻譯、批次翻譯、術語表抽取、結構檢視與啟動本機 Web UI。"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Literal, Optional
+
+import typer
+from rich.console import Console
+from rich.panel import Panel
+from rich.progress import (
+    BarColumn,
+    MofNCompleteColumn,
+    Progress,
+    SpinnerColumn,
+    TextColumn,
+    TimeElapsedColumn,
+)
+from rich.table import Table
+
+from tw_doc_translator.models import (
+    DocumentFormat,
+    Glossary,
+    LocalizationOptions,
+    ProgressEvent,
+    TranslationConfig,
+    TranslationMode,
+)
+from tw_doc_translator.pipeline import (
+    default_output_path,
+    extract_document_glossary,
+    inspect_document,
+    translate_document,
+)
+
+app = typer.Typer(
+    name="tw-translate",
+    help="使用最新 Google GenAI SDK（google-genai >= 3.5.0 與 Interactions API）將外文文件無損翻譯為道地臺灣正體中文。",
+    add_completion=False,
+)
+console = Console()
+
+
+def _load_dotenv_if_present() -> None:
+    """若工作目錄存在 .env 檔案則自動載入環境變數。"""
+    try:
+        from dotenv import load_dotenv
+
+        load_dotenv()
+    except Exception:
+        pass
+
+
+def _build_config(
+    *,
+    model: str,
+    mode: TranslationMode,
+    source_lang: str,
+    api_key: str | None,
+    auto_glossary: bool,
+    glossary_path: Path | None,
+    chain_context: bool,
+    concurrency: int,
+    thinking_level: Literal["minimal", "low", "medium", "high"] | None,
+    temperature: float,
+    pdf_bilingual_layout: Literal["interleaved", "side_by_side"],
+    use_cache: bool,
+    cache_db: str,
+    taiwan_quotes: bool,
+    cjk_spacing: bool,
+    term_safeguard: bool,
+    normalize_punctuation: bool,
+) -> TranslationConfig:
+    custom_glossary = Glossary.load_json(glossary_path) if glossary_path else None
+    return TranslationConfig(
+        model=model,
+        mode=mode,
+        source_lang=source_lang,
+        api_key=api_key,
+        auto_glossary=auto_glossary,
+        custom_glossary=custom_glossary,
+        chain_context=chain_context,
+        concurrency=concurrency,
+        thinking_level=thinking_level,
+        temperature=temperature,
+        pdf_bilingual_layout=pdf_bilingual_layout,
+        use_cache=use_cache,
+        cache_path=cache_db if use_cache else None,
+        localization=LocalizationOptions(
+            taiwan_quotes=taiwan_quotes,
+            cjk_latin_spacing=cjk_spacing,
+            terminology_safeguard=term_safeguard,
+            normalize_punctuation=normalize_punctuation,
+        ),
+    )
+
+
+@app.command("inspect")
+def cmd_inspect(
+    input_file: Path = typer.Argument(..., exists=True, readable=True, help="欲檢視的文件路徑（EPUB/DOCX/ODT/PDF/HTML/MD）"),
+) -> None:
+    """檢視文件結構（段落數、字元數、圖片、內嵌字型、目錄與連結統計）。"""
+    info = inspect_document(input_file)
+    table = Table(title=f"文件結構分析：{input_file.name}", show_header=True, header_style="bold cyan")
+    table.add_column("項目", style="bold")
+    table.add_column("數值")
+    table.add_row("檔案格式", info.format.value.upper())
+    table.add_row("可翻譯段落數", f"{info.unit_count:,}")
+    table.add_row("估計待譯字元數", f"{info.char_count:,}")
+    table.add_row("圖片數量", f"{info.image_count:,}")
+    table.add_row("內嵌／使用字型數", f"{info.font_count:,}")
+    table.add_row("目錄（TOC）項目數", f"{info.toc_count:,}")
+    table.add_row("超連結數量", f"{info.link_count:,}")
+    table.add_row("章節／區段數", f"{len(info.sections):,}")
+    if info.metadata:
+        for k, v in info.metadata.items():
+            table.add_row(f"中繼資料 · {k}", str(v))
+    console.print(table)
+
+
+@app.command("glossary")
+def cmd_glossary(
+    input_file: Path = typer.Argument(..., exists=True, readable=True, help="來源文件路徑"),
+    output: Path = typer.Option(Path("glossary.json"), "-o", "--output", help="輸出術語表 JSON 路徑"),
+    model: str = typer.Option("gemini-4-hydrogen", "-m", "--model", help="使用的 Gemini 模型"),
+    api_key: Optional[str] = typer.Option(None, "--api-key", help="Gemini API 金鑰（預設讀取 GEMINI_API_KEY）"),
+) -> None:
+    """僅抽取文件專有名詞術語表並輸出為 JSON，方便人工審訂後再進行全文翻譯。"""
+    _load_dotenv_if_present()
+    cfg = TranslationConfig(model=model, api_key=api_key, auto_glossary=True)
+    with console.status(f"[bold cyan]正在以 {model} 抽取《{input_file.name}》專有名詞術語表……"):
+        glossary = extract_document_glossary(input_file, config=cfg)
+
+    glossary.save_json(output)
+    console.print(
+        Panel.fit(
+            f"[bold green]術語表抽取完成！[/bold green]\n"
+            f"書名譯名：{glossary.book_title or '（未指定）'}\n"
+            f"詞條總數：{len(glossary.entries)} 筆\n"
+            f"已儲存至：{output}",
+            title="術語表摘要",
+        )
+    )
+
+
+@app.command("translate")
+def cmd_translate(
+    input_file: Path = typer.Argument(..., exists=True, readable=True, help="來源文件路徑"),
+    output: Optional[Path] = typer.Option(None, "-o", "--output", help="輸出檔案路徑（省略則自動命名）"),
+    mode: TranslationMode = typer.Option(TranslationMode.ZH_TW, "--mode", help="輸出模式：zh-tw 或 bilingual"),
+    model: str = typer.Option("gemini-4-hydrogen", "-m", "--model", help="Gemini 模型名稱"),
+    source_lang: str = typer.Option("auto", "--source-lang", help="來源語言（預設 auto 自動偵測）"),
+    api_key: Optional[str] = typer.Option(None, "--api-key", help="Gemini API 金鑰（省略時讀取 GEMINI_API_KEY）"),
+    glossary: Optional[Path] = typer.Option(None, "--glossary", exists=True, help="載入自訂術語表 JSON"),
+    export_glossary: Optional[Path] = typer.Option(None, "--export-glossary", help="輸出本次使用的術語表 JSON"),
+    auto_glossary: bool = typer.Option(True, "--auto-glossary/--no-auto-glossary", help="是否自動抽取全書術語表"),
+    chain_context: bool = typer.Option(False, "--chain-context", help="啟用 Interactions API 同章節 previous_interaction_id 串接"),
+    concurrency: int = typer.Option(4, "--concurrency", min=1, max=16, help="並行翻譯批次數"),
+    thinking_level: Optional[str] = typer.Option(None, "--thinking-level", help="選填推理強度：minimal / low / medium / high"),
+    temperature: float = typer.Option(0.2, "--temperature", min=0.0, max=2.0, help="生成溫度"),
+    pdf_bilingual_layout: str = typer.Option("interleaved", "--pdf-bilingual-layout", help="PDF 雙語排版：interleaved 或 side_by_side"),
+    use_cache: bool = typer.Option(True, "--cache/--no-cache", help="是否啟用 SQLite 翻譯快取與斷點續傳"),
+    cache_db: str = typer.Option(".tw_translator_cache.sqlite3", "--cache-db", help="快取資料庫路徑"),
+    taiwan_quotes: bool = typer.Option(True, "--taiwan-quotes/--no-taiwan-quotes", help="轉換為臺灣全形「」『』引號"),
+    cjk_spacing: bool = typer.Option(True, "--cjk-spacing/--no-cjk-spacing", help="中英數字混排自動補空格"),
+    term_safeguard: bool = typer.Option(True, "--term-safeguard/--no-term-safeguard", help="套用臺灣用語安全修正表"),
+    normalize_punctuation: bool = typer.Option(True, "--normalize-punctuation/--no-normalize-punctuation", help="規範中文全形標點"),
+) -> None:
+    """將單份外文文件無損翻譯為道地臺灣正體中文。"""
+    _load_dotenv_if_present()
+    cfg = _build_config(
+        model=model,
+        mode=mode,
+        source_lang=source_lang,
+        api_key=api_key,
+        auto_glossary=auto_glossary,
+        glossary_path=glossary,
+        chain_context=chain_context,
+        concurrency=concurrency,
+        thinking_level=thinking_level,  # type: ignore[arg-type]
+        temperature=temperature,
+        pdf_bilingual_layout=pdf_bilingual_layout,  # type: ignore[arg-type]
+        use_cache=use_cache,
+        cache_db=cache_db,
+        taiwan_quotes=taiwan_quotes,
+        cjk_spacing=cjk_spacing,
+        term_safeguard=term_safeguard,
+        normalize_punctuation=normalize_punctuation,
+    )
+
+    out_path = output or default_output_path(input_file, mode)
+
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[bold blue]{task.description}"),
+        BarColumn(),
+        MofNCompleteColumn(),
+        TimeElapsedColumn(),
+        console=console,
+    ) as progress:
+        task_id = progress.add_task(f"準備翻譯 {input_file.name}", total=None)
+
+        def _on_progress(ev: ProgressEvent) -> None:
+            if ev.total > 0:
+                progress.update(task_id, total=ev.total, completed=ev.current, description=ev.message)
+            else:
+                progress.update(task_id, description=ev.message)
+
+        result = translate_document(
+            input_path=input_file,
+            output_path=out_path,
+            config=cfg,
+            progress_callback=_on_progress,
+        )
+
+    if export_glossary:
+        result.glossary.save_json(export_glossary)
+
+    summary = Table.grid(padding=(0, 2))
+    summary.add_row("[bold]輸出檔案：[/bold]", result.output_path)
+    summary.add_row("[bold]格式／模式：[/bold]", f"{result.format.value.upper()} · {result.mode.value}")
+    summary.add_row("[bold]使用模型：[/bold]", result.model)
+    summary.add_row(
+        "[bold]段落統計：[/bold]",
+        f"共 {result.total_units:,} 段（新譯 {result.translated_units:,}、快取命中 {result.cached_units:,}）",
+    )
+    summary.add_row("[bold]保留資源：[/bold]", f"圖片 {result.document_info.image_count}、字型 {result.document_info.font_count}、目錄 {result.document_info.toc_count}、連結 {result.document_info.link_count}")
+    summary.add_row("[bold]術語詞條：[/bold]", f"{len(result.glossary.entries)} 筆")
+    summary.add_row(
+        "[bold]Token 用量：[/bold]",
+        f"總計 {result.usage.total_tokens:,}（輸入 {result.usage.input_tokens:,} / 輸出 {result.usage.output_tokens:,} / 快取 {result.usage.cached_tokens:,}）",
+    )
+    summary.add_row("[bold]總耗時：[/bold]", f"{result.elapsed_seconds:.1f} 秒")
+    console.print(Panel(summary, title="[bold green]臺灣正體中文無損翻譯完成[/bold green]", border_style="green"))
+
+
+@app.command("batch")
+def cmd_batch(
+    input_dir: Path = typer.Argument(..., exists=True, file_okay=False, help="包含待譯文件的資料夾"),
+    out_dir: Optional[Path] = typer.Option(None, "-o", "--out-dir", help="輸出資料夾（預設輸出於原檔案同目錄）"),
+    mode: TranslationMode = typer.Option(TranslationMode.ZH_TW, "--mode", help="輸出模式：zh-tw 或 bilingual"),
+    model: str = typer.Option("gemini-4-hydrogen", "-m", "--model", help="Gemini 模型名稱"),
+    recursive: bool = typer.Option(False, "-r", "--recursive", help="是否遞迴搜尋子資料夾"),
+    concurrency: int = typer.Option(4, "--concurrency", min=1, max=16, help="單檔並行批次數"),
+    cache_db: str = typer.Option(".tw_translator_cache.sqlite3", "--cache-db", help="共用快取資料庫路徑"),
+) -> None:
+    """批次翻譯資料夾內所有支援格式文件（EPUB/DOCX/ODT/PDF/HTML/Markdown）。"""
+    _load_dotenv_if_present()
+    pattern_iter = input_dir.rglob("*") if recursive else input_dir.glob("*")
+    files: list[Path] = []
+    for p in sorted(pattern_iter):
+        if not p.is_file():
+            continue
+        if p.stem.endswith(("_zh-TW", "_bilingual")):
+            continue
+        try:
+            DocumentFormat.from_path(p)
+            files.append(p)
+        except ValueError:
+            continue
+
+    if not files:
+        console.print("[yellow]找不到任何支援格式的待譯文件。[/yellow]")
+        raise typer.Exit(code=0)
+
+    console.print(f"[bold cyan]共找到 {len(files)} 份文件，開始批次翻譯……[/bold cyan]")
+    cfg = TranslationConfig(
+        model=model,
+        mode=mode,
+        concurrency=concurrency,
+        cache_path=cache_db,
+    )
+
+    for idx, fpath in enumerate(files, start=1):
+        rel_out = (
+            (out_dir / default_output_path(fpath, mode).name)
+            if out_dir
+            else default_output_path(fpath, mode)
+        )
+        console.print(f"\n[bold][{idx}/{len(files)}][/bold] {fpath.name} → {rel_out.name}")
+        result = translate_document(fpath, output_path=rel_out, config=cfg)
+        console.print(
+            f"  [green]✓ 完成[/green]（{result.total_units} 段，耗時 {result.elapsed_seconds:.1f}s，{result.usage.total_tokens:,} tokens）"
+        )
+
+
+@app.command("web")
+def cmd_web(
+    host: str = typer.Option("127.0.0.1", "--host", help="監聽主機位址"),
+    port: int = typer.Option(8765, "--port", help="監聽連接埠"),
+    reload: bool = typer.Option(False, "--reload", help="開發模式熱重載"),
+) -> None:
+    """啟動本機 Web 視覺化翻譯介面（支援拖放上傳、即時進度與術語表檢視）。"""
+    _load_dotenv_if_present()
+    import uvicorn
+
+    console.print(
+        Panel.fit(
+            f"[bold green]臺灣正體中文無損文件翻譯 Web UI 啟動中[/bold green]\n"
+            f"請於瀏覽器開啟：[link=http://{host}:{port}]http://{host}:{port}[/link]\n"
+            f"環境金鑰狀態：{'[green]已偵測到 GEMINI_API_KEY[/green]' if os.environ.get('GEMINI_API_KEY') else '[yellow]尚未設定 GEMINI_API_KEY（可於網頁介面中輸入）[/yellow]'}",
+            title="tw-translate web",
+        )
+    )
+    uvicorn.run(
+        "tw_doc_translator.web.app:app",
+        host=host,
+        port=port,
+        reload=reload,
+    )
+
+
+if __name__ == "__main__":
+    app()

@@ -1,0 +1,18 @@
+services:
+  tw-translator:
+    build: .
+    container_name: tw-doc-translator
+    restart: unless-stopped
+    ports:
+      - "8765:8765"
+    environment:
+      # 請於專案目錄建立 .env 或於系統設定 GEMINI_API_KEY（亦可留空改在網頁介面輸入）
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - TW_TRANSLATOR_MODEL=${TW_TRANSLATOR_MODEL:-gemini-4-hydrogen}
+      - TW_TRANSLATOR_CACHE_DB=/data/cache.sqlite3
+      - TW_TRANSLATOR_JOBS_DIR=/data/jobs
+    volumes:
+      # 持久化 SQLite 翻譯快取（斷點續傳）與翻譯成品檔案
+      - ./data:/data
+      # 若使用 CLI 模式翻譯本機書籍，可將檔案放進 ./books 後透過容器內 /books 存取
+      - ./books:/books

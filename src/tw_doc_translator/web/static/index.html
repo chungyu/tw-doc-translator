@@ -1,0 +1,718 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>臺灣正體中文無損文件翻譯引擎 · Gemini Interactions API</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --border: rgba(148, 163, 184, 0.22);
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #6366f1;
+      --accent-glow: rgba(99, 102, 241, 0.28);
+      --emerald: #10b981;
+      --amber: #f59e0b;
+      --rose: #f43f5e;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", system-ui, -apple-system, sans-serif;
+      background: radial-gradient(circle at top right, #1e1b4b 0%, var(--bg) 55%);
+      color: var(--text);
+      min-height: 100vh;
+      line-height: 1.6;
+    }
+    .container {
+      max-width: 1080px;
+      margin: 0 auto;
+      padding: 2rem 1.25rem 4rem;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 1rem;
+      margin-bottom: 1.5rem;
+    }
+    .brand h1 { margin: 0; font-size: 1.6rem; letter-spacing: 0.02em; }
+    .brand p { margin: 0.25rem 0 0; color: var(--muted); font-size: 0.92rem; }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      padding: 0.35rem 0.75rem;
+      border-radius: 999px;
+      font-size: 0.82rem;
+      background: rgba(99, 102, 241, 0.16);
+      border: 1px solid rgba(99, 102, 241, 0.4);
+      color: #c7d2fe;
+    }
+    .pill.ok { background: rgba(16, 185, 129, 0.14); border-color: rgba(16, 185, 129, 0.45); color: #a7f3d0; }
+    .pill.warn { background: rgba(245, 158, 11, 0.15); border-color: rgba(245, 158, 11, 0.45); color: #fde68a; }
+    .pill.err { background: rgba(244, 63, 94, 0.15); border-color: rgba(244, 63, 94, 0.45); color: #fecdd3; }
+    .dot {
+      width: 8px; height: 8px; border-radius: 50%; background: currentColor;
+      display: inline-block;
+    }
+    .dot.pulse { animation: pulse 1.3s infinite ease-in-out; }
+    @keyframes pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.35; transform: scale(0.8); } }
+    .grid {
+      display: grid;
+      grid-template-columns: 1.1fr 0.9fr;
+      gap: 1.25rem;
+    }
+    @media (max-width: 860px) { .grid { grid-template-columns: 1fr; } }
+    .card {
+      background: rgba(30, 41, 59, 0.84);
+      backdrop-filter: blur(12px);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 1.35rem;
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.25);
+    }
+    .card h2 {
+      margin: 0 0 1rem;
+      font-size: 1.05rem;
+      color: #e2e8f0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+    }
+    .jobs-card { margin-bottom: 1.25rem; }
+    .job-list { display: flex; flex-direction: column; gap: 0.6rem; }
+    .job-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      padding: 0.75rem 0.9rem;
+      border-radius: 12px;
+      background: rgba(15, 23, 42, 0.55);
+      border: 1px solid var(--border);
+    }
+    .job-meta { display: flex; flex-direction: column; gap: 0.2rem; min-width: 240px; flex: 1; }
+    .job-title { font-weight: 700; font-size: 0.92rem; display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+    .job-sub { font-size: 0.8rem; color: var(--muted); }
+    .job-actions { display: flex; gap: 0.45rem; flex-wrap: wrap; }
+    .btn-sm {
+      padding: 0.4rem 0.75rem;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: rgba(99, 102, 241, 0.22);
+      color: #e0e7ff;
+      font-size: 0.82rem;
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: none;
+    }
+    .btn-sm:hover { filter: brightness(1.12); }
+    .btn-sm.emerald { background: rgba(16, 185, 129, 0.22); border-color: rgba(16, 185, 129, 0.45); color: #a7f3d0; }
+    .btn-sm.amber { background: rgba(245, 158, 11, 0.22); border-color: rgba(245, 158, 11, 0.45); color: #fde68a; }
+    .dropzone {
+      border: 2px dashed rgba(129, 140, 248, 0.45);
+      border-radius: 14px;
+      padding: 2rem 1.2rem;
+      text-align: center;
+      cursor: pointer;
+      transition: all 0.2s ease;
+      background: rgba(15, 23, 42, 0.45);
+    }
+    .dropzone:hover, .dropzone.dragover {
+      border-color: #818cf8;
+      background: rgba(99, 102, 241, 0.12);
+      transform: translateY(-1px);
+    }
+    .dropzone strong { display: block; font-size: 1.05rem; margin-bottom: 0.35rem; }
+    .dropzone span { color: var(--muted); font-size: 0.86rem; }
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 0.65rem;
+      margin-top: 1rem;
+    }
+    .stat-box {
+      background: rgba(15, 23, 42, 0.55);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.65rem 0.75rem;
+    }
+    .stat-box .label { font-size: 0.76rem; color: var(--muted); }
+    .stat-box .val { font-size: 1.08rem; font-weight: 700; margin-top: 0.15rem; }
+    .form-group { margin-bottom: 0.95rem; }
+    label.field-label { display: block; font-size: 0.85rem; color: #cbd5e1; margin-bottom: 0.35rem; font-weight: 600; }
+    select, input[type="text"], input[type="password"], input[type="number"], textarea {
+      width: 100%;
+      padding: 0.6rem 0.75rem;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: rgba(15, 23, 42, 0.75);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 0.92rem;
+    }
+    textarea {
+      min-height: 78px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.82rem;
+      resize: vertical;
+    }
+    .mode-switch { display: grid; grid-template-columns: 1fr 1fr; gap: 0.65rem; }
+    .mode-btn {
+      padding: 0.75rem;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: rgba(15, 23, 42, 0.55);
+      color: var(--text);
+      cursor: pointer;
+      text-align: left;
+      transition: all 0.15s ease;
+    }
+    .mode-btn.active {
+      border-color: #818cf8;
+      background: rgba(99, 102, 241, 0.2);
+      box-shadow: 0 0 0 2px var(--accent-glow);
+    }
+    .mode-btn small { display: block; color: var(--muted); font-size: 0.76rem; margin-top: 0.15rem; }
+    .checks { display: grid; grid-template-columns: 1fr 1fr; gap: 0.5rem 0.75rem; margin-top: 0.3rem; }
+    .check-item { display: flex; align-items: center; gap: 0.45rem; font-size: 0.85rem; color: #cbd5e1; cursor: pointer; }
+    .check-item input { accent-color: var(--accent); width: 16px; height: 16px; }
+    .btn-primary {
+      width: 100%;
+      margin-top: 0.6rem;
+      padding: 0.85rem 1.2rem;
+      border: none;
+      border-radius: 12px;
+      background: linear-gradient(135deg, #6366f1, #4f46e5);
+      color: white;
+      font-size: 1rem;
+      font-weight: 700;
+      cursor: pointer;
+      transition: transform 0.12s ease, opacity 0.15s;
+    }
+    .btn-primary:hover:not(:disabled) { transform: translateY(-1px); filter: brightness(1.06); }
+    .btn-primary:disabled { opacity: 0.5; cursor: not-allowed; }
+    .progress-card { margin-top: 1.25rem; display: none; }
+    .progress-card.visible { display: block; }
+    .progress-bar-bg {
+      height: 12px;
+      border-radius: 999px;
+      background: rgba(15, 23, 42, 0.8);
+      overflow: hidden;
+      margin: 0.75rem 0;
+      border: 1px solid var(--border);
+    }
+    .progress-bar-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, #6366f1, #10b981);
+      transition: width 0.3s ease;
+    }
+    .stage-row { display: flex; justify-content: space-between; align-items: center; font-size: 0.9rem; gap: 0.75rem; flex-wrap: wrap; }
+    .downloads { display: flex; gap: 0.75rem; margin-top: 1rem; flex-wrap: wrap; }
+    .btn-dl {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      padding: 0.65rem 1.1rem;
+      border-radius: 10px;
+      text-decoration: none;
+      font-weight: 600;
+      font-size: 0.9rem;
+      background: var(--emerald);
+      color: #052e16;
+    }
+    .btn-dl.secondary { background: rgba(148, 163, 184, 0.2); color: var(--text); border: 1px solid var(--border); }
+    table.glossary-table { width: 100%; border-collapse: collapse; margin-top: 1rem; font-size: 0.85rem; }
+    table.glossary-table th, table.glossary-table td { padding: 0.5rem 0.6rem; border-bottom: 1px solid var(--border); text-align: left; }
+    table.glossary-table th { color: var(--muted); font-weight: 600; }
+    .error-banner {
+      margin-top: 0.8rem;
+      padding: 0.75rem 1rem;
+      border-radius: 10px;
+      background: rgba(244, 63, 94, 0.16);
+      border: 1px solid rgba(244, 63, 94, 0.45);
+      color: #fecdd3;
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="brand">
+        <h1>臺灣正體中文無損文件翻譯引擎</h1>
+        <p>基於最新官方 Google GenAI SDK（Interactions API）· 保留原書排版、圖片、字型、目錄與內部連結</p>
+      </div>
+      <div style="display:flex; gap:0.5rem; flex-wrap:wrap;">
+        <span class="pill" id="activityPill"><span class="dot"></span> 任務狀態讀取中…</span>
+        <span class="pill" id="sdkPill">SDK 載入中…</span>
+        <span class="pill" id="keyPill">金鑰狀態檢查中…</span>
+      </div>
+    </header>
+
+    <!-- 即時任務監控與歷史紀錄 -->
+    <div class="card jobs-card" id="jobsCard" style="display:none;">
+      <h2>
+        <span>即時翻譯任務監控與斷點續傳</span>
+        <span style="font-size:0.8rem; font-weight:500; color:var(--muted);" id="cacheSummary">SQLite 快取：0 段</span>
+      </h2>
+      <div class="job-list" id="jobList"></div>
+    </div>
+
+    <div class="grid">
+      <!-- 左側：檔案上傳與結構預覽 -->
+      <div class="card">
+        <h2>1. 選擇欲翻譯的外文文件</h2>
+        <div class="dropzone" id="dropzone">
+          <input type="file" id="fileInput" hidden accept=".epub,.docx,.odt,.pdf,.html,.htm,.md,.markdown" />
+          <strong id="fileNameLabel">拖放檔案至此，或點擊瀏覽本機檔案</strong>
+          <span>支援格式：EPUB 電子書、DOCX、ODT、PDF、HTML、Markdown</span>
+        </div>
+
+        <div id="inspectPanel" style="display:none;">
+          <div class="stats-grid">
+            <div class="stat-box"><div class="label">文件格式</div><div class="val" id="stFormat">-</div></div>
+            <div class="stat-box"><div class="label">待譯段落數</div><div class="val" id="stUnits">-</div></div>
+            <div class="stat-box"><div class="label">估計字元數</div><div class="val" id="stChars">-</div></div>
+            <div class="stat-box"><div class="label">保留圖片數</div><div class="val" id="stImages">-</div></div>
+            <div class="stat-box"><div class="label">字型／目錄</div><div class="val" id="stFontsToc">-</div></div>
+            <div class="stat-box"><div class="label">超連結數量</div><div class="val" id="stLinks">-</div></div>
+          </div>
+        </div>
+
+        <div class="form-group" style="margin-top:1.15rem;">
+          <label class="field-label" for="customGlossary">自訂術語表 JSON（選填，將覆蓋自動抽取的同名詞條）</label>
+          <textarea id="customGlossary" placeholder='例如：{"Anthropic": "Anthropic", "Transformer": "轉換器（Transformer）"}'></textarea>
+        </div>
+
+        <div class="form-group" id="apiKeyGroup">
+          <label class="field-label" for="apiKeyInput">Gemini API 金鑰（若環境變數已設定 GEMINI_API_KEY 可留空）</label>
+          <input type="password" id="apiKeyInput" placeholder="AIza..." autocomplete="off" />
+        </div>
+      </div>
+
+      <!-- 右側：翻譯與在地化設定 -->
+      <div class="card">
+        <h2>2. 翻譯模型與臺灣在地化設定</h2>
+
+        <div class="form-group">
+          <label class="field-label">輸出模式</label>
+          <div class="mode-switch">
+            <button type="button" class="mode-btn active" data-mode="zh-tw">
+              <strong>純臺灣正體中文</strong>
+              <small>無損替換內文，閱讀體驗最純淨</small>
+            </button>
+            <button type="button" class="mode-btn" data-mode="bilingual">
+              <strong>雙語對照（原文＋譯文）</strong>
+              <small>逐段或逐頁並陳，適合精讀學習</small>
+            </button>
+          </div>
+        </div>
+
+        <div class="form-group" id="pdfLayoutGroup" style="display:none;">
+          <label class="field-label" for="pdfLayout">PDF 雙語排版方式</label>
+          <select id="pdfLayout">
+            <option value="interleaved">原頁與譯頁交錯（保留單頁比例與目錄連結）</option>
+            <option value="side_by_side">左右雙頁併排（原頁在左、譯頁在右）</option>
+          </select>
+        </div>
+
+        <div class="form-group">
+          <label class="field-label" for="modelSelect">Gemini 模型（Interactions API）</label>
+          <select id="modelSelect"></select>
+        </div>
+
+        <div style="display:grid; grid-template-columns:1fr 1fr; gap:0.75rem;">
+          <div class="form-group">
+            <label class="field-label" for="sourceLang">來源語言</label>
+            <select id="sourceLang">
+              <option value="auto">自動偵測（推薦）</option>
+              <option value="English">英文（English）</option>
+              <option value="Japanese">日文（日本語）</option>
+              <option value="Korean">韓文（한국어）</option>
+              <option value="German">德文（Deutsch）</option>
+              <option value="French">法文（Français）</option>
+              <option value="Spanish">西班牙文（Español）</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label class="field-label" for="concurrency">並行請求數</label>
+            <input type="number" id="concurrency" value="4" min="1" max="16" />
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label class="field-label">臺灣正體中文在地化與引擎選項</label>
+          <div class="checks">
+            <label class="check-item"><input type="checkbox" id="optGlossary" checked /> 自動建立全書術語表</label>
+            <label class="check-item"><input type="checkbox" id="optCache" checked /> SQLite 斷點續傳快取</label>
+            <label class="check-item"><input type="checkbox" id="optQuotes" checked /> 全形「」『』引號</label>
+            <label class="check-item"><input type="checkbox" id="optSpacing" checked /> 中英數字自動空白</label>
+            <label class="check-item"><input type="checkbox" id="optSafeguard" checked /> 臺灣用語安全修正</label>
+            <label class="check-item"><input type="checkbox" id="optChain" /> 章節上下文串接</label>
+          </div>
+        </div>
+
+        <button class="btn-primary" id="startBtn" disabled>開始無損翻譯</button>
+        <div class="error-banner" id="errorBanner"></div>
+      </div>
+    </div>
+
+    <!-- 進度與結果面板 -->
+    <div class="card progress-card" id="progressCard">
+      <h2>
+        <span>3. 翻譯進度與成果下載</span>
+        <span style="font-size:0.8rem; color:var(--muted);" id="activeJobLabel"></span>
+      </h2>
+      <div class="stage-row">
+        <span id="progressMsg">準備中…</span>
+        <strong id="progressPct">0%</strong>
+      </div>
+      <div class="progress-bar-bg">
+        <div class="progress-bar-fill" id="progressBar"></div>
+      </div>
+      <div class="stats-grid" style="grid-template-columns: repeat(4, 1fr);">
+        <div class="stat-box"><div class="label">完成段落</div><div class="val" id="prUnits">0 / 0</div></div>
+        <div class="stat-box"><div class="label">快取命中</div><div class="val" id="prCache">0</div></div>
+        <div class="stat-box"><div class="label">術語詞條</div><div class="val" id="prGlossary">0</div></div>
+        <div class="stat-box"><div class="label">累計 Tokens</div><div class="val" id="prTokens">0</div></div>
+      </div>
+
+      <div class="downloads" id="downloadRow" style="display:none;">
+        <a class="btn-dl" id="dlDocBtn" href="#">下載翻譯後文件</a>
+        <a class="btn-dl secondary" id="dlGlossaryBtn" href="#">下載全書術語表 JSON</a>
+      </div>
+
+      <div id="glossaryPreview" style="display:none; margin-top:1.1rem;">
+        <strong style="font-size:0.92rem;">自動抽取之全書統一術語表（前 20 筆預覽）</strong>
+        <table class="glossary-table">
+          <thead><tr><th>原文</th><th>臺灣正體中文譯名</th><th>類別</th></tr></thead>
+          <tbody id="glossaryBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let selectedFile = null;
+    let selectedFormat = "";
+    let selectedMode = "zh-tw";
+    let activeEventSource = null;
+
+    const dropzone = document.getElementById("dropzone");
+    const fileInput = document.getElementById("fileInput");
+    const startBtn = document.getElementById("startBtn");
+    const errorBanner = document.getElementById("errorBanner");
+
+    function showError(msg) {
+      errorBanner.textContent = msg;
+      errorBanner.style.display = msg ? "block" : "none";
+    }
+
+    function escapeHtml(s) {
+      return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    }
+
+    function updatePdfLayoutVisibility() {
+      const box = document.getElementById("pdfLayoutGroup");
+      box.style.display = (selectedFormat === "pdf" && selectedMode === "bilingual") ? "block" : "none";
+    }
+
+    function attachJobStream(jobId, labelText) {
+      if (activeEventSource) {
+        activeEventSource.close();
+        activeEventSource = null;
+      }
+      showError("");
+      document.getElementById("downloadRow").style.display = "none";
+      document.getElementById("glossaryPreview").style.display = "none";
+      document.getElementById("activeJobLabel").textContent = labelText || `任務 ${jobId}`;
+      const card = document.getElementById("progressCard");
+      card.classList.add("visible");
+      document.getElementById("progressBar").style.width = "4%";
+      document.getElementById("progressMsg").textContent = "正在連線至即時進度串流……";
+
+      const es = new EventSource(`/api/jobs/${jobId}/events`);
+      activeEventSource = es;
+
+      es.onmessage = (evt) => {
+        const msg = JSON.parse(evt.data);
+        if (msg.type === "progress") {
+          const p = msg.data;
+          const pct = p.total > 0 ? Math.min(100, Math.round((p.current / p.total) * 100)) : (p.stage === "completed" ? 100 : 10);
+          document.getElementById("progressBar").style.width = `${pct}%`;
+          document.getElementById("progressPct").textContent = `${pct}%`;
+          document.getElementById("progressMsg").textContent = p.message;
+          document.getElementById("prUnits").textContent = `${p.current.toLocaleString()} / ${p.total.toLocaleString()}`;
+          document.getElementById("prCache").textContent = p.cache_hits.toLocaleString();
+          document.getElementById("prGlossary").textContent = p.glossary_count.toLocaleString();
+          document.getElementById("prTokens").textContent = (p.usage?.total_tokens || 0).toLocaleString();
+        } else if (msg.type === "result") {
+          es.close();
+          activeEventSource = null;
+          const r = msg.data;
+          document.getElementById("progressBar").style.width = "100%";
+          document.getElementById("progressPct").textContent = "100%";
+          document.getElementById("progressMsg").textContent = `翻譯完成！耗時 ${Number(r.elapsed_seconds || 0).toFixed(1)} 秒`;
+          document.getElementById("dlDocBtn").href = `/api/jobs/${jobId}/download`;
+          document.getElementById("dlGlossaryBtn").href = `/api/jobs/${jobId}/glossary`;
+          document.getElementById("downloadRow").style.display = "flex";
+
+          const entries = r.glossary?.entries || [];
+          if (entries.length > 0) {
+            const tbody = document.getElementById("glossaryBody");
+            tbody.innerHTML = "";
+            entries.slice(0, 20).forEach(e => {
+              const tr = document.createElement("tr");
+              tr.innerHTML = `<td>${escapeHtml(e.source)}</td><td><strong>${escapeHtml(e.target)}</strong></td><td>${escapeHtml(e.category)}</td>`;
+              tbody.appendChild(tr);
+            });
+            document.getElementById("glossaryPreview").style.display = "block";
+          }
+          startBtn.disabled = !selectedFile;
+          refreshJobs();
+        } else if (msg.type === "error") {
+          es.close();
+          activeEventSource = null;
+          showError(`翻譯中斷／失敗：${msg.data.message}（已翻譯段落已保存在 SQLite 快取，可於上方任務列點選「一鍵斷點續傳」）`);
+          startBtn.disabled = !selectedFile;
+          refreshJobs();
+        }
+      };
+
+      es.onerror = () => {
+        es.close();
+        activeEventSource = null;
+        startBtn.disabled = !selectedFile;
+        refreshJobs();
+      };
+    }
+
+    async function resumeJob(jobId, filename) {
+      showError("");
+      const fd = new FormData();
+      fd.append("api_key", document.getElementById("apiKeyInput").value);
+      fd.append("model", document.getElementById("modelSelect").value);
+      fd.append("mode", selectedMode);
+      fd.append("concurrency", document.getElementById("concurrency").value);
+      try {
+        const res = await fetch(`/api/jobs/${jobId}/resume`, { method: "POST", body: fd });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "無法續傳任務");
+        refreshJobs();
+        attachJobStream(jobId, `續傳：${filename} (${jobId})`);
+        document.getElementById("progressCard").scrollIntoView({ behavior: "smooth" });
+      } catch (err) {
+        showError(err.message);
+      }
+    }
+
+    async function refreshJobs() {
+      try {
+        const res = await fetch("/api/jobs");
+        const data = await res.json();
+        const actPill = document.getElementById("activityPill");
+        if (data.running_count > 0) {
+          actPill.className = "pill ok";
+          actPill.innerHTML = `<span class="dot pulse"></span> 執行中：${data.running_count} 個翻譯任務`;
+        } else {
+          actPill.className = "pill";
+          actPill.innerHTML = `<span class="dot"></span> 目前待命中（無執行中任務）`;
+        }
+
+        document.getElementById("cacheSummary").textContent = `SQLite 斷點快取：${Number(data.cache_entries || 0).toLocaleString()} 段`;
+
+        const jobsCard = document.getElementById("jobsCard");
+        const jobList = document.getElementById("jobList");
+        if (!data.jobs || data.jobs.length === 0) {
+          jobsCard.style.display = "none";
+          return;
+        }
+
+        jobsCard.style.display = "block";
+        jobList.innerHTML = "";
+        data.jobs.forEach(j => {
+          const statusMap = {
+            running: ['ok', '執行中'],
+            queued: ['warn', '排隊中'],
+            completed: ['ok', '已完成'],
+            failed: ['err', '已失敗'],
+            interrupted: ['warn', '已中斷'],
+          };
+          const [cls, text] = statusMap[j.status] || ['', j.status];
+          const lp = j.last_progress;
+          let detail = `${j.model} · ${j.mode}`;
+          if (lp && lp.total > 0) {
+            detail += ` · 進度 ${lp.current.toLocaleString()} / ${lp.total.toLocaleString()} 段`;
+          }
+          if (j.error) {
+            detail += ` · ${j.error}`;
+          }
+
+          const row = document.createElement("div");
+          row.className = "job-row";
+          row.innerHTML = `
+            <div class="job-meta">
+              <div class="job-title">
+                <span>${escapeHtml(j.filename)}</span>
+                <span class="pill ${cls}" style="padding:0.12rem 0.55rem; font-size:0.74rem;">${j.status === 'running' ? '<span class="dot pulse"></span>' : ''}${text}</span>
+                <code style="font-size:0.75rem; color:var(--muted);">${escapeHtml(j.job_id)}</code>
+              </div>
+              <div class="job-sub">${escapeHtml(detail)}</div>
+            </div>
+            <div class="job-actions"></div>
+          `;
+
+          const actions = row.querySelector(".job-actions");
+          if (j.status === "running" || j.status === "queued") {
+            const btn = document.createElement("button");
+            btn.className = "btn-sm";
+            btn.textContent = "檢視即時進度";
+            btn.onclick = () => attachJobStream(j.job_id, `${j.filename} (${j.job_id})`);
+            actions.appendChild(btn);
+          }
+          if (j.can_resume) {
+            const btn = document.createElement("button");
+            btn.className = "btn-sm amber";
+            btn.textContent = "一鍵斷點續傳";
+            btn.onclick = () => resumeJob(j.job_id, j.filename);
+            actions.appendChild(btn);
+          }
+          if (j.has_output) {
+            const a = document.createElement("a");
+            a.className = "btn-sm emerald";
+            a.href = `/api/jobs/${j.job_id}/download`;
+            a.textContent = "下載譯檔";
+            actions.appendChild(a);
+          }
+          if (j.has_glossary) {
+            const a = document.createElement("a");
+            a.className = "btn-sm";
+            a.href = `/api/jobs/${j.job_id}/glossary`;
+            a.textContent = "術語表";
+            actions.appendChild(a);
+          }
+          jobList.appendChild(row);
+        });
+      } catch (e) {
+        // 忽略偶發輪詢錯誤
+      }
+    }
+
+    // 載入伺服器組態與任務列表
+    fetch("/api/config").then(r => r.json()).then(cfg => {
+      document.getElementById("sdkPill").textContent = `google-genai ${cfg.sdk_version}`;
+      const kp = document.getElementById("keyPill");
+      if (cfg.has_env_api_key) {
+        kp.textContent = "已偵測 GEMINI_API_KEY";
+        kp.classList.add("ok");
+      } else {
+        kp.textContent = "請輸入 Gemini API 金鑰";
+        kp.classList.add("warn");
+      }
+      const sel = document.getElementById("modelSelect");
+      cfg.models.forEach(m => {
+        const opt = document.createElement("option");
+        opt.value = m.id;
+        opt.textContent = m.label;
+        if (m.id === cfg.default_model) opt.selected = true;
+        sel.appendChild(opt);
+      });
+    });
+
+    refreshJobs();
+    setInterval(refreshJobs, 5000);
+
+    // 模式切換
+    document.querySelectorAll(".mode-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".mode-btn").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        selectedMode = btn.dataset.mode;
+        updatePdfLayoutVisibility();
+      });
+    });
+
+    // 檔案選取與拖放
+    dropzone.addEventListener("click", () => fileInput.click());
+    dropzone.addEventListener("dragover", e => { e.preventDefault(); dropzone.classList.add("dragover"); });
+    dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
+    dropzone.addEventListener("drop", e => {
+      e.preventDefault();
+      dropzone.classList.remove("dragover");
+      if (e.dataTransfer.files.length) handleFile(e.dataTransfer.files[0]);
+    });
+    fileInput.addEventListener("change", () => {
+      if (fileInput.files.length) handleFile(fileInput.files[0]);
+    });
+
+    async function handleFile(file) {
+      showError("");
+      selectedFile = file;
+      document.getElementById("fileNameLabel").textContent = `已選擇：${file.name}（${(file.size / 1024).toFixed(1)} KB）`;
+      startBtn.disabled = true;
+
+      const fd = new FormData();
+      fd.append("file", file);
+      try {
+        const res = await fetch("/api/inspect", { method: "POST", body: fd });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "無法解析檔案");
+        selectedFormat = data.format;
+        document.getElementById("stFormat").textContent = data.format.toUpperCase();
+        document.getElementById("stUnits").textContent = data.unit_count.toLocaleString();
+        document.getElementById("stChars").textContent = data.char_count.toLocaleString();
+        document.getElementById("stImages").textContent = data.image_count.toLocaleString();
+        document.getElementById("stFontsToc").textContent = `${data.font_count} / ${data.toc_count}`;
+        document.getElementById("stLinks").textContent = data.link_count.toLocaleString();
+        document.getElementById("inspectPanel").style.display = "block";
+        updatePdfLayoutVisibility();
+        startBtn.disabled = false;
+      } catch (err) {
+        showError(err.message);
+      }
+    }
+
+    // 啟動新翻譯任務
+    startBtn.addEventListener("click", async () => {
+      if (!selectedFile) return;
+      showError("");
+      startBtn.disabled = true;
+
+      const fd = new FormData();
+      fd.append("file", selectedFile);
+      fd.append("mode", selectedMode);
+      fd.append("model", document.getElementById("modelSelect").value);
+      fd.append("source_lang", document.getElementById("sourceLang").value);
+      fd.append("api_key", document.getElementById("apiKeyInput").value);
+      fd.append("concurrency", document.getElementById("concurrency").value);
+      fd.append("pdf_bilingual_layout", document.getElementById("pdfLayout").value);
+      fd.append("auto_glossary", document.getElementById("optGlossary").checked);
+      fd.append("use_cache", document.getElementById("optCache").checked);
+      fd.append("taiwan_quotes", document.getElementById("optQuotes").checked);
+      fd.append("cjk_latin_spacing", document.getElementById("optSpacing").checked);
+      fd.append("terminology_safeguard", document.getElementById("optSafeguard").checked);
+      fd.append("chain_context", document.getElementById("optChain").checked);
+      fd.append("custom_glossary_json", document.getElementById("customGlossary").value);
+
+      try {
+        const res = await fetch("/api/jobs", { method: "POST", body: fd });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "建立翻譯任務失敗");
+        refreshJobs();
+        attachJobStream(data.job_id, `${selectedFile.name} (${data.job_id})`);
+      } catch (err) {
+        showError(err.message);
+        startBtn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>

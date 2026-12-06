@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=69.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tw-doc-translator"
+version = "1.0.0"
+description = "使用最新 Google GenAI SDK (google-genai >= 3.5.0) 與 Interactions API 將外文文件無損翻譯為道地臺灣正體中文（支援 EPUB / DOCX / ODT / PDF / HTML / Markdown）"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+dependencies = [
+    "google-genai>=3.5.0",
+    "pydantic>=2.7.0",
+    "lxml>=5.0.0",
+    "python-docx>=1.1.0",
+    "pymupdf>=1.24.0",
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.30.0",
+    "python-multipart>=0.0.9",
+    "typer>=0.12.0",
+    "rich>=13.7.0",
+    "python-dotenv>=1.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "httpx>=0.27.0",
+]
+
+[project.scripts]
+tw-translate = "tw_doc_translator.cli:app"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+tw_doc_translator = ["web/static/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
