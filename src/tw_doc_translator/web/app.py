@@ -742,17 +742,22 @@ async def api_agent_chat(req: _AgentChatRequest) -> JSONResponse:
         )
 
     sid = req.session_id.strip() or uuid.uuid4().hex[:12]
+    req_model = req.model.strip() or "gemini-4-hydrogen"
     agent = _AGENT_SESSIONS.get(sid)
     if agent is None:
         base_dir = Path(req.work_dir).expanduser() if req.work_dir.strip() else Path.cwd()
         agent = TranslationAgent(
-            model=req.model.strip() or "gemini-4-hydrogen",
+            model=req_model,
             translation_model=req.translation_model.strip() or "gemini-3.5-flash-lite",
             api_key=effective_key,
             base_dir=base_dir,
             cache_path=str(CACHE_DB_PATH),
         )
         _AGENT_SESSIONS[sid] = agent
+    elif agent.model != req_model:
+        # 使用者在介面切換模型時即時套用，避免仍沿用先前 503 的舊模型
+        agent.model = req_model
+        agent.previous_interaction_id = None
 
     try:
         res = await agent.run(msg)
@@ -762,6 +767,7 @@ async def api_agent_chat(req: _AgentChatRequest) -> JSONResponse:
     return JSONResponse(
         {
             "session_id": sid,
+            "model_used": res.model_used or agent.model,
             "reply": res.reply,
             "steps_taken": res.steps_taken,
             "tool_calls": [

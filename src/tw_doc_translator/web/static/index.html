@@ -730,8 +730,11 @@
         if (!res.ok) throw new Error(data.detail || "Agent 執行失敗");
         agentSessionId = data.session_id;
         let toolSummary = "";
+        const modelBadge = data.model_used ? `<span style="color:#a7f3d0; font-size:0.75rem;">[模型：${escapeHtml(data.model_used)}]</span> ` : "";
         if (data.tool_calls && data.tool_calls.length > 0) {
-          toolSummary = `<div style="font-size:0.78rem; color:#93c5fd; margin-bottom:0.35rem;">已自主呼叫工具：${data.tool_calls.map(t => escapeHtml(t.name)).join(" → ")}</div>`;
+          toolSummary = `<div style="font-size:0.78rem; color:#93c5fd; margin-bottom:0.35rem;">${modelBadge}已自主呼叫工具：${data.tool_calls.map(t => escapeHtml(t.name)).join(" → ")}</div>`;
+        } else if (modelBadge) {
+          toolSummary = `<div style="margin-bottom:0.25rem;">${modelBadge}</div>`;
         }
         appendAgentMsg("assistant", toolSummary + escapeHtml(data.reply));
         refreshJobs();

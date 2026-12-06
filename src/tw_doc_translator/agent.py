@@ -62,6 +62,7 @@ class AgentRunResult(BaseModel):
     """單輪 Agent 對話／自主任務執行結果。"""
 
     reply: str
+    model_used: str = ""
     interaction_id: str | None = None
     steps_taken: int = 0
     tool_calls: list[dict[str, Any]] = Field(default_factory=list)
@@ -222,6 +223,22 @@ _TOOL_DECLARATIONS: list[dict[str, Any]] = [
 ]
 
 
+_DEFAULT_AGENT_FALLBACKS = [
+    "gemini-3.5-flash-lite",
+    "gemini-4-hydrogen",
+    "gemini-4-neon",
+]
+
+
+def _is_service_overloaded_error(exc: Exception) -> bool:
+    """判斷是否屬於 503 高負載／暫時不可用錯誤，適合自動切換備援模型。"""
+    msg = _format_error_detail(exc).lower()
+    return any(
+        sig in msg
+        for sig in ("503", "service_unavailable", "high demand", "overloaded", "unavailable")
+    )
+
+
 class TranslationAgent:
     """基於 Interactions API Function Calling 的多輪自主翻譯出版 Agent。"""
 
@@ -230,6 +247,7 @@ class TranslationAgent:
         *,
         model: str = "gemini-4-hydrogen",
         translation_model: str = "gemini-3.5-flash-lite",
+        fallback_models: list[str] | None = None,
         api_key: str | None = None,
         base_dir: Path | str | None = None,
         cache_path: str | None = ".tw_translator_cache.sqlite3",
@@ -238,6 +256,11 @@ class TranslationAgent:
     ) -> None:
         self.model = model
         self.translation_model = translation_model
+        self.fallback_models = (
+            list(fallback_models)
+            if fallback_models is not None
+            else list(_DEFAULT_AGENT_FALLBACKS)
+        )
         self.base_dir = Path(base_dir).resolve() if base_dir else Path.cwd().resolve()
         self.cache_path = cache_path
         self.max_steps = max(1, min(30, max_steps))
@@ -265,27 +288,63 @@ class TranslationAgent:
             p = (self.base_dir / p).resolve()
         return p
 
-    async def _call_llm_with_retry(self, **kwargs: Any) -> Any:
+    async def _call_llm_with_retry(
+        self,
+        *,
+        on_event: Callable[[AgentEvent], None] | None = None,
+        step_num: int = 1,
+        **kwargs: Any,
+    ) -> Any:
+        """呼叫 Interactions API；若主模型持續 503 高負載，自動無縫切換至可用備援模型。"""
+        candidates = [self.model] + [m for m in self.fallback_models if m != self.model]
         last_exc: Exception | None = None
-        for attempt in range(5):
-            await self.rate_limit_gate.wait_if_cooling_down()
-            try:
-                res = await asyncio.wait_for(
-                    self.client.aio.interactions.create(timeout=120.0, **kwargs),
-                    timeout=135.0,
-                )
-                self.rate_limit_gate.record_success()
-                return res
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                last_exc = exc
-                if attempt >= 4 or not _is_retryable_error(exc):
+
+        for idx, cand_model in enumerate(candidates):
+            call_kwargs = dict(kwargs)
+            call_kwargs["model"] = cand_model
+            # 若切換到備援模型且原本在首步尚未形成工具對話，不帶舊模型的 previous_interaction_id 避免不相容
+            if idx > 0 and isinstance(call_kwargs.get("input"), str):
+                call_kwargs.pop("previous_interaction_id", None)
+
+            # 主模型遇 503 重試 2 次即快速降級，避免使用者空等
+            max_attempts = 2 if (idx < len(candidates) - 1) else 4
+            for attempt in range(max_attempts):
+                await self.rate_limit_gate.wait_if_cooling_down()
+                try:
+                    res = await asyncio.wait_for(
+                        self.client.aio.interactions.create(timeout=90.0, **call_kwargs),
+                        timeout=105.0,
+                    )
+                    self.rate_limit_gate.record_success()
+                    if cand_model != self.model:
+                        self.model = cand_model
+                    return res
+                except asyncio.CancelledError:
                     raise
-                if _is_rate_limit_error(exc):
-                    await self.rate_limit_gate.trigger_429(exc)
-                    continue
-                await asyncio.sleep(min(20.0, 1.8 ** attempt))
+                except Exception as exc:
+                    last_exc = exc
+                    if not _is_retryable_error(exc):
+                        raise
+                    if _is_rate_limit_error(exc):
+                        await self.rate_limit_gate.trigger_429(exc)
+                        continue
+                    if attempt + 1 < max_attempts:
+                        await asyncio.sleep(min(8.0, 1.5 ** attempt))
+                        continue
+                    # 若因 503 高負載失敗且還有備援模型，立即切換至下一個模型
+                    if _is_service_overloaded_error(exc) and idx + 1 < len(candidates):
+                        nxt = candidates[idx + 1]
+                        if on_event is not None:
+                            on_event(
+                                AgentEvent(
+                                    type="status",
+                                    step=step_num,
+                                    message=f"模型 {cand_model} 暫時高負載（503），自動切換備援模型 {nxt} 繼續執行……",
+                                )
+                            )
+                        break
+                    raise
+
         assert last_exc is not None
         raise last_exc
 
@@ -511,7 +570,11 @@ class TranslationAgent:
             if prev_id:
                 req_kwargs["previous_interaction_id"] = prev_id
 
-            interaction = await self._call_llm_with_retry(**req_kwargs)
+            interaction = await self._call_llm_with_retry(
+                on_event=_emit,
+                step_num=step_num,
+                **req_kwargs,
+            )
             prev_id = getattr(interaction, "id", prev_id)
             self.previous_interaction_id = prev_id
             total_usage.add(_extract_usage(interaction))
@@ -526,6 +589,7 @@ class TranslationAgent:
                 _emit(AgentEvent(type="reply", step=step_num, message=final_text))
                 return AgentRunResult(
                     reply=final_text,
+                    model_used=self.model,
                     interaction_id=prev_id,
                     steps_taken=step_num,
                     tool_calls=executed_calls,

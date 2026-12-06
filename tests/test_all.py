@@ -1238,6 +1238,38 @@ def test_mcp_server_registration_and_offline_tools(tmp_path: Path) -> None:
     assert call_out is not None
 
 
+def test_agent_automatic_503_model_failover(tmp_path: Path) -> None:
+    """驗證當主模型遭遇 503 service_unavailable 高負載時，Agent 自動無縫切換備援模型繼續執行。"""
+    import asyncio
+    from tw_doc_translator.agent import TranslationAgent
+
+    called_models: list[str] = []
+
+    async def _mock_create(**kwargs: Any) -> Any:
+        m = kwargs["model"]
+        called_models.append(m)
+        if m == "gemini-4-hydrogen":
+            raise RuntimeError(
+                "Error code: 503 - {'error': {'message': 'gemini-4-hydrogen is currently experiencing high demand', 'code': 'service_unavailable'}}"
+            )
+        usage = SimpleNamespace(total_input_tokens=20, total_output_tokens=15, total_tokens=35, total_cached_tokens=0)
+        return SimpleNamespace(id="fb_1", steps=[], output_text="已透過備援模型順利回應！", usage=usage)
+
+    fake_client = SimpleNamespace(aio=SimpleNamespace(interactions=SimpleNamespace(create=_mock_create)))
+    agent = TranslationAgent(
+        model="gemini-4-hydrogen",
+        fallback_models=["gemini-3.5-flash-lite"],
+        base_dir=tmp_path,
+        client=fake_client,  # type: ignore[arg-type]
+    )
+    res = asyncio.run(agent.run("你好"))
+    assert res.model_used == "gemini-3.5-flash-lite"
+    assert "備援模型" in res.reply
+    assert "gemini-4-hydrogen" in called_models
+    assert "gemini-3.5-flash-lite" in called_models
+
+
+
 
 
 
