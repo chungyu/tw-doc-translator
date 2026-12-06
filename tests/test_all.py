@@ -978,5 +978,35 @@ def test_opencc_offline_s2tw_no_api_key_cli_and_web(tmp_path: Path, monkeypatch:
     assert "軟體與記憶體指南" in dl.text
 
 
+def test_epub_malformed_attribute_name_recovery(tmp_path: Path) -> None:
+    """驗證 EPUB 內含不合 XML 規範的殘缺屬性（如 opacity:）時能自動容錯並正常翻譯。"""
+    src = tmp_path / "dirty.epub"
+    _make_sample_epub(src)
+    # 注入帶不合法屬性名 opacity: 的 span 標籤至 ch1.xhtml
+    with zipfile.ZipFile(src, "r") as zin:
+        entries = {name: zin.read(name) for name in zin.namelist()}
+    entries["OEBPS/ch1.xhtml"] = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+        b'<p>Hello <span style="color:red;" opacity: 0.5>broken attribute</span> world.</p>'
+        b"</body></html>"
+    )
+    dirty = tmp_path / "dirty2.epub"
+    with zipfile.ZipFile(dirty, "w") as zout:
+        zout.writestr("mimetype", entries["mimetype"], compress_type=zipfile.ZIP_STORED)
+        for name, data in entries.items():
+            if name != "mimetype":
+                zout.writestr(name, data, compress_type=zipfile.ZIP_DEFLATED)
+
+    info = inspect_document(dirty)
+    assert info.unit_count > 0
+
+    out = tmp_path / "dirty2_zh-TW.epub"
+    res = translate_document(dirty, out, config=TranslationConfig(engine="opencc", use_cache=False))
+    assert res.total_units > 0
+    assert out.is_file()
+
+
+
 
 

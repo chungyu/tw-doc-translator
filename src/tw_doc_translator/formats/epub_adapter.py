@@ -16,8 +16,9 @@ import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
-from lxml import etree
+from lxml import etree, html as lxml_html
 
 from tw_doc_translator.formats.base import DocumentAdapter, is_translatable_text
 from tw_doc_translator.markup import (
@@ -189,14 +190,25 @@ class EpubAdapter(DocumentAdapter):
 
     def _parse_xml(self, raw: bytes) -> etree._ElementTree:
         parser = etree.XMLParser(recover=True, remove_blank_text=False, resolve_entities=False)
-        root = etree.fromstring(raw, parser=parser)
+        root = None
+        try:
+            root = etree.fromstring(raw, parser=parser)
+        except Exception:
+            root = None
+        if root is None:
+            html_parser = lxml_html.HTMLParser(encoding="utf-8", remove_blank_text=False)
+            root = lxml_html.fromstring(raw, parser=html_parser)
         return etree.ElementTree(root)
 
     def _resolve_relative(self, base_file: str, href: str) -> str:
         base_dir = posixpath.dirname(base_file)
         clean_href = href.split("#", 1)[0]
         joined = posixpath.normpath(posixpath.join(base_dir, clean_href)) if base_dir else posixpath.normpath(clean_href)
-        return joined.lstrip("/")
+        candidate = joined.lstrip("/")
+        if candidate in self._entries:
+            return candidate
+        unquoted = unquote(candidate)
+        return unquoted if unquoted in self._entries else candidate
 
     def _parse_container_and_opf(self) -> None:
         container_raw = self._entries.get("META-INF/container.xml")

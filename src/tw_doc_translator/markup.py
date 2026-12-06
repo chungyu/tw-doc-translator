@@ -37,9 +37,17 @@ class InlineMarkupMap:
         """註冊可含譯文的行內包裹元素（如 <a>, <em>, <span>, <w:r>, <text:span>）。"""
         self._counter += 1
         tag_id = str(self._counter)
-        shell = etree.Element(elem.tag, nsmap=elem.nsmap)
+        try:
+            shell = etree.Element(elem.tag, nsmap=elem.nsmap)
+        except ValueError:
+            # 容錯：若原書 XHTML 含非標準標籤名，安全降級為 span 避免解析中斷
+            shell = etree.Element("span")
         for k, v in elem.attrib.items():
-            shell.set(k, v)
+            try:
+                shell.set(k, v)
+            except ValueError:
+                # 容錯：部分電子書原始碼會夾帶不合 XML 規範的屬性（例如 'opacity:'），略過以確保順利翻譯
+                continue
         self.nodes[tag_id] = shell
         return tag_id
 
