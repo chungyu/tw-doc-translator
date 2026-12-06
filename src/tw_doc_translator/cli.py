@@ -19,6 +19,9 @@ from rich.progress import (
 )
 from rich.table import Table
 
+from tw_doc_translator.agent import AgentEvent, TranslationAgent
+from tw_doc_translator.auditor import audit_document, detect_document_language, repair_document
+from tw_doc_translator.mcp_server import run_mcp_server
 from tw_doc_translator.models import (
     DocumentFormat,
     Glossary,
@@ -334,6 +337,141 @@ def cmd_batch(
         console.print(
             f"  [green]✓ 完成[/green]（{result.total_units} 段，耗時 {result.elapsed_seconds:.1f}s，{result.usage.total_tokens:,} tokens）"
         )
+
+
+@app.command("audit")
+def cmd_audit(
+    input_file: Path = typer.Argument(..., exists=True, readable=True, help="欲健檢的譯檔路徑"),
+    glossary: Optional[Path] = typer.Option(None, "--glossary", exists=True, help="選填術語表 JSON 以檢查譯名一致性"),
+    mode: TranslationMode = typer.Option(TranslationMode.ZH_TW, "--mode", help="譯檔模式：zh-tw 或 bilingual"),
+    limit: int = typer.Option(25, "--limit", min=1, max=200, help="最多顯示的問題明細筆數"),
+) -> None:
+    """免 API Key！全面健檢譯檔的臺灣正體中文品質（簡體殘留、大陸用語、疑似漏譯、標點與術語）。"""
+    g = Glossary.load_json(glossary) if glossary else None
+    report = audit_document(input_file, glossary=g, mode=mode, max_issues=limit)
+
+    color = "green" if report.quality_score >= 98 else ("yellow" if report.quality_score >= 90 else "red")
+    console.print(
+        Panel.fit(
+            f"[bold {color}]品質分數：{report.quality_score:.2f} / 100[/bold {color}]\n"
+            f"總段落數：{report.total_units:,} · 通過：{report.clean_units:,} · 待修正段落：{report.flagged_units:,}（共 {report.issue_count:,} 項）\n"
+            f"問題分佈：{report.summary_by_type or '無問題'}",
+            title=f"臺灣正體品質健檢：{input_file.name}",
+            border_style=color,
+        )
+    )
+    if report.issues:
+        tbl = Table(show_header=True, header_style="bold yellow")
+        tbl.add_column("類型", style="bold")
+        tbl.add_column("說明")
+        tbl.add_column("片段摘錄", overflow="fold")
+        for iss in report.issues[:limit]:
+            tbl.add_row(iss.issue_type, iss.detail, iss.excerpt)
+        console.print(tbl)
+
+
+@app.command("repair")
+def cmd_repair(
+    input_file: Path = typer.Argument(..., exists=True, readable=True, help="欲修復的譯檔路徑"),
+    output: Optional[Path] = typer.Option(None, "-o", "--output", help="輸出檔案路徑（省略則另存 _repaired）"),
+    engine: str = typer.Option("opencc", "--engine", help="修復引擎：opencc（免金鑰快速修正簡體／大陸用語／標點）或 gemini（含 AI 補譯漏譯段）"),
+    model: str = typer.Option("gemini-3.5-flash-lite", "-m", "--model", help="engine=gemini 時使用的模型"),
+    glossary: Optional[Path] = typer.Option(None, "--glossary", exists=True, help="選填術語表 JSON"),
+    max_units: int = typer.Option(80, "--max-units", min=1, max=500, help="單次最多修復段落數"),
+) -> None:
+    """只針對品質健檢抓出的問題段落進行局部自動修復（不重翻整本書）。"""
+    _load_dotenv_if_present()
+    g = Glossary.load_json(glossary) if glossary else None
+    cfg = TranslationConfig(
+        engine="opencc" if engine == "opencc" else "gemini",
+        model=model,
+        custom_glossary=g,
+    )
+    with console.status("[bold cyan]正在掃描並局部修復問題段落……"):
+        res = repair_document(input_file, output_path=output, config=cfg, glossary=g, max_units=max_units)
+
+    console.print(
+        Panel.fit(
+            f"[bold green]局部修復完成！[/bold green]\n"
+            f"輸出檔案：{res.output_path}\n"
+            f"修復段落：{res.repaired_unit_count:,} 段（引擎：{res.engine_used}）\n"
+            f"品質分數：{res.before_score:.2f} → [bold green]{res.after_score:.2f}[/bold green]（問題數 {res.before_issues} → {res.after_issues}）",
+            title="tw-translate repair",
+            border_style="green",
+        )
+    )
+
+
+@app.command("agent")
+def cmd_agent(
+    prompt: Optional[str] = typer.Argument(None, help="自然語言任務指令（省略則進入多輪互動式總編對話模式）"),
+    model: str = typer.Option("gemini-4-hydrogen", "-m", "--model", help="總編 Agent 決策模型"),
+    translation_model: str = typer.Option("gemini-3.5-flash-lite", "--translation-model", help="Agent 呼叫翻譯工具時的預設模型"),
+    work_dir: Path = typer.Option(Path("."), "--dir", help="Agent 預設工作目錄"),
+    api_key: Optional[str] = typer.Option(None, "--api-key", help="Gemini API 金鑰（省略時讀取 GEMINI_API_KEY）"),
+    max_steps: int = typer.Option(12, "--max-steps", min=1, max=30, help="單輪最大自主工具步驟數"),
+) -> None:
+    """啟動基於 Interactions API Function Calling 的自主翻譯總編 Agent。"""
+    import asyncio
+
+    _load_dotenv_if_present()
+    agent = TranslationAgent(
+        model=model,
+        translation_model=translation_model,
+        api_key=api_key,
+        base_dir=work_dir,
+        max_steps=max_steps,
+    )
+
+    def _on_event(ev: AgentEvent) -> None:
+        if ev.type == "tool_call":
+            console.print(f"  [bold cyan]⚙ 步驟 {ev.step} 呼叫工具：[/bold cyan]{ev.tool_name}({ev.arguments})")
+        elif ev.type == "tool_result":
+            console.print(f"  [dim]✓ {ev.message}[/dim]")
+
+    async def _run_once(msg: str) -> None:
+        res = await agent.run(msg, on_event=_on_event)
+        console.print(
+            Panel(
+                res.reply,
+                title=f"[bold green]翻譯總編 Agent 回覆（共 {len(res.tool_calls)} 次工具呼叫 · {res.usage.total_tokens:,} tokens）[/bold green]",
+                border_style="green",
+            )
+        )
+
+    if prompt:
+        asyncio.run(_run_once(prompt))
+        return
+
+    console.print(
+        Panel.fit(
+            f"[bold cyan]臺灣正體中文翻譯出版總編 Agent 已啟動[/bold cyan]\n"
+            f"決策模型：{model} · 翻譯工具預設模型：{translation_model}\n"
+            f"工作目錄：{work_dir.resolve()}\n"
+            f"輸入您的自然語言需求（輸入 exit 或 quit 離開）。",
+            title="tw-translate agent",
+        )
+    )
+    while True:
+        try:
+            user_in = console.input("\n[bold yellow]您 > [/bold yellow]").strip()
+        except (EOFError, KeyboardInterrupt):
+            console.print("\n已結束對話。")
+            break
+        if not user_in:
+            continue
+        if user_in.lower() in {"exit", "quit", "q"}:
+            break
+        asyncio.run(_run_once(user_in))
+
+
+@app.command("mcp")
+def cmd_mcp(
+    transport: str = typer.Option("stdio", "--transport", help="MCP 傳輸協定：stdio（預設，供 Antigravity/IDE 掛載）/ streamable-http / sse"),
+) -> None:
+    """啟動標準 MCP Server，讓外部 AI Agent 直接呼叫本專案翻譯、離線簡轉臺與品質健檢工具。"""
+    _load_dotenv_if_present()
+    run_mcp_server(transport=transport)
 
 
 @app.command("web")

@@ -1027,6 +1027,218 @@ def test_epub_malformed_attribute_name_recovery(tmp_path: Path) -> None:
     assert out.is_file()
 
 
+def test_language_detection_audit_and_partial_repair(tmp_path: Path) -> None:
+    """驗證語系偵測、臺灣正體品質健檢（Audit）與局部自動修復（Repair）。"""
+    from tw_doc_translator.auditor import audit_document, detect_document_language, repair_document
+
+    # 1. 簡體中文語系偵測應自動建議 opencc
+    sc_md = tmp_path / "sc.md"
+    sc_md.write_text("# 软件开发指南\n\n这款软件在内存中运行，默认连接数据库并播放视频，点击鼠标查看详细文档。\n", encoding="utf-8")
+    det_sc = detect_document_language(sc_md)
+    assert det_sc.detected_language == "Simplified Chinese"
+    assert det_sc.recommended_engine == "opencc"
+
+    # 2. 英文語系偵測應自動建議 gemini
+    en_md = tmp_path / "en.md"
+    en_md.write_text("# Software Guide\n\nThis book explains distributed systems, caching, and memory management.\n", encoding="utf-8")
+    det_en = detect_document_language(en_md)
+    assert det_en.detected_language == "English"
+    assert det_en.recommended_engine == "gemini"
+
+    # 3. 混合問題譯檔：含殘留簡體、大陸用語、彎引號與未譯英文段落
+    mixed_md = tmp_path / "mixed_zh-TW.md"
+    mixed_md.write_text(
+        "# 系統架構\n\n"
+        "這是正確的臺灣正體中文段落。\n\n"
+        "這段有殘留“軟件”與内存和视频問題。\n\n"
+        "This entire long English paragraph was accidentally left completely untranslated in the output book.\n",
+        encoding="utf-8",
+    )
+    rep_before = audit_document(mixed_md)
+    assert rep_before.quality_score < 100.0
+    assert "mainland_term" in rep_before.summary_by_type
+    assert "simplified_residue" in rep_before.summary_by_type
+    assert "punctuation_style" in rep_before.summary_by_type
+    assert "untranslated_foreign" in rep_before.summary_by_type
+
+    # 4. 混合修復（離線修簡體／大陸詞＋模擬 Gemini 補譯英文段為完整臺灣正體中文）
+    class _ChineseRepairClient:
+        async def _create(self, **kwargs: Any) -> Any:
+            usage = SimpleNamespace(total_input_tokens=40, total_output_tokens=30, total_tokens=70, total_cached_tokens=0)
+            payload = {"items": [{"id": "0", "translation": "這整段原本遺漏的英文內容已經順利補譯為道地的臺灣正體中文。"}]}
+            return SimpleNamespace(id="rep_1", output_text=json.dumps(payload, ensure_ascii=False), usage=usage)
+
+        def __init__(self) -> None:
+            self.aio = SimpleNamespace(interactions=SimpleNamespace(create=self._create))
+
+    repaired_md = tmp_path / "mixed_repaired.md"
+    repair_res = repair_document(
+        mixed_md,
+        repaired_md,
+        config=TranslationConfig(engine="gemini", use_cache=False),
+        client=_ChineseRepairClient(),  # type: ignore[arg-type]
+    )
+    assert repair_res.repaired_unit_count == 2
+    assert repair_res.after_score > repair_res.before_score
+    assert repair_res.after_issues == 0
+    fixed_text = repaired_md.read_text(encoding="utf-8")
+    assert "「軟體」" in fixed_text
+    assert "記憶體" in fixed_text
+    assert "影片" in fixed_text
+    assert "順利補譯為道地的臺灣正體中文" in fixed_text
+
+    # 5. CLI audit 指令驗證
+    runner = CliRunner()
+    r_aud = runner.invoke(cli_app, ["audit", str(repaired_md)])
+    assert r_aud.exit_code == 0
+    assert "100.00" in r_aud.output
+
+
+def test_translation_agent_multi_step_function_calling_and_web_chat(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """驗證 Interactions API Function Calling 自主總編 Agent 多輪規劃與工具回傳。"""
+    import asyncio
+    import tw_doc_translator.web.app as web_mod
+    from tw_doc_translator.agent import TranslationAgent
+
+    sc_file = tmp_path / "book_sc.md"
+    sc_file.write_text("# 软件说明\n\n点击鼠标打开内存与数据库页面。\n", encoding="utf-8")
+    out_file = tmp_path / "book_tw.md"
+
+    class ScriptedAgentInteractions:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+            self.turn = 0
+
+        async def create(self, **kwargs: Any) -> Any:
+            self.calls.append(kwargs)
+            self.turn += 1
+            usage = SimpleNamespace(total_input_tokens=50, total_output_tokens=30, total_tokens=80, total_cached_tokens=0)
+            if self.turn == 1:
+                return SimpleNamespace(
+                    id="ag_1",
+                    steps=[
+                        SimpleNamespace(
+                            type="function_call",
+                            id="call_1",
+                            name="inspect_and_detect",
+                            arguments={"file_path": str(sc_file)},
+                        )
+                    ],
+                    output_text="",
+                    usage=usage,
+                )
+            if self.turn == 2:
+                return SimpleNamespace(
+                    id="ag_2",
+                    steps=[
+                        SimpleNamespace(
+                            type="function_call",
+                            id="call_2",
+                            name="translate_file",
+                            arguments={"file_path": str(sc_file), "output_path": str(out_file), "engine": "auto"},
+                        )
+                    ],
+                    output_text="",
+                    usage=usage,
+                )
+            if self.turn == 3:
+                return SimpleNamespace(
+                    id="ag_3",
+                    steps=[
+                        SimpleNamespace(
+                            type="function_call",
+                            id="call_3",
+                            name="audit_file",
+                            arguments={"file_path": str(out_file)},
+                        )
+                    ],
+                    output_text="",
+                    usage=usage,
+                )
+            return SimpleNamespace(
+                id="ag_4",
+                steps=[],
+                output_text=f"已完成簡轉臺與品質健檢（100 分），檔案儲存於 {out_file.name}。",
+                usage=usage,
+            )
+
+    scripted = ScriptedAgentInteractions()
+    fake_agent_client = SimpleNamespace(aio=SimpleNamespace(interactions=scripted))
+
+    events_seen: list[str] = []
+    agent = TranslationAgent(
+        model="gemini-4-hydrogen",
+        base_dir=tmp_path,
+        cache_path=None,
+        client=fake_agent_client,  # type: ignore[arg-type]
+    )
+    res = asyncio.run(
+        agent.run(
+            f"請幫我把 {sc_file.name} 轉成臺灣正體中文並做品質健檢",
+            on_event=lambda ev: events_seen.append(ev.type),
+        )
+    )
+    assert res.steps_taken == 4
+    assert [tc["name"] for tc in res.tool_calls] == ["inspect_and_detect", "translate_file", "audit_file"]
+    assert res.tool_calls[2]["result"]["quality_score"] == 100.0
+    assert out_file.is_file()
+    assert "軟體說明" in out_file.read_text(encoding="utf-8")
+    # 驗證每輪皆遵循 Interactions API 規範重傳 tools 與 previous_interaction_id
+    assert scripted.calls[1]["previous_interaction_id"] == "ag_1"
+    assert scripted.calls[1]["input"][0]["type"] == "function_result"
+    assert scripted.calls[1]["input"][0]["call_id"] == "call_1"
+    assert len(scripted.calls[1]["tools"]) >= 6
+
+    # 驗證 Web UI /api/agent/chat 端點
+    monkeypatch.setattr(web_mod, "_AGENT_SESSIONS", {"sess1": agent})
+    # 重置 turn 讓下一次直接回覆
+    scripted.turn = 3
+    client = TestClient(web_app)
+    r_chat = client.post(
+        "/api/agent/chat",
+        json={"message": "確認完成狀態", "session_id": "sess1", "api_key": "fake"},
+    )
+    assert r_chat.status_code == 200
+    assert "100 分" in r_chat.json()["reply"]
+
+
+def test_mcp_server_registration_and_offline_tools(tmp_path: Path) -> None:
+    """驗證標準 MCP Server 工具註冊與離線工具實際呼叫。"""
+    import asyncio
+    from tw_doc_translator.mcp_server import create_mcp_server
+
+    server = create_mcp_server()
+    tools = asyncio.run(server.list_tools())
+    tool_names = {t.name for t in tools}
+    assert {
+        "scan_documents",
+        "inspect_document_tool",
+        "convert_s2tw_offline",
+        "extract_glossary_tool",
+        "translate_document_tool",
+        "audit_and_repair_document",
+    }.issubset(tool_names)
+
+    # 實際透過 MCP call_tool 執行離線簡轉臺與品質健檢
+    sc_md = tmp_path / "mcp_sc.md"
+    sc_md.write_text("# 数据库与内存\n\n默认运行这款软件。\n", encoding="utf-8")
+    tw_md = tmp_path / "mcp_tw.md"
+
+    call_out = asyncio.run(
+        server.call_tool(
+            "convert_s2tw_offline",
+            {"file_path": str(sc_md), "output_path": str(tw_md)},
+        )
+    )
+    assert tw_md.is_file()
+    assert "資料庫與記憶體" in tw_md.read_text(encoding="utf-8")
+    assert call_out is not None
+
+
+
 
 
 

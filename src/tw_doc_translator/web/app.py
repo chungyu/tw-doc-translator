@@ -26,7 +26,10 @@ from urllib.parse import quote
 import google.genai as genai
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from pydantic import BaseModel
 
+from tw_doc_translator.agent import TranslationAgent
+from tw_doc_translator.auditor import audit_document, repair_document_async
 from tw_doc_translator.models import (
     DocumentFormat,
     Glossary,
@@ -126,6 +129,7 @@ class _JobState:
 
 _JOBS: dict[str, _JobState] = {}
 _SCANNED_ROOT: Path | None = None
+_AGENT_SESSIONS: dict[str, TranslationAgent] = {}
 
 
 def _safe_filename(filename: str) -> str:
@@ -656,4 +660,118 @@ async def api_download_glossary(job_id: str) -> FileResponse:
         headers={
             "Content-Disposition": f"attachment; filename*=UTF-8''{encoded_name}"
         },
+    )
+
+
+@app.post("/api/jobs/{job_id}/audit")
+async def api_audit_job(job_id: str) -> JSONResponse:
+    """免 API Key 對已完成譯檔執行全書臺灣正體中文品質健檢。"""
+    _ensure_jobs_loaded()
+    state = _JOBS.get(job_id)
+    if state is None or state.status != "completed" or not state.output_path.is_file():
+        raise HTTPException(status_code=404, detail="找不到已完成的翻譯成品，無法健檢。")
+    glossary = Glossary.load_json(state.glossary_path) if state.glossary_path.is_file() else None
+    mode_val = TranslationMode(str(state.config_snapshot.get("mode", "zh-tw")))
+    report = await asyncio.to_thread(
+        audit_document,
+        state.output_path,
+        glossary=glossary,
+        mode=mode_val,
+        max_issues=50,
+    )
+    return JSONResponse(report.model_dump())
+
+
+@app.post("/api/jobs/{job_id}/repair")
+async def api_repair_job(
+    job_id: str,
+    engine: str = Form("opencc"),
+    model: str = Form("gemini-3.5-flash-lite"),
+    api_key: str = Form(""),
+) -> JSONResponse:
+    """針對已完成譯檔的健檢異常段落執行局部自動修復並就地更新成品。"""
+    _ensure_jobs_loaded()
+    state = _JOBS.get(job_id)
+    if state is None or state.status != "completed" or not state.output_path.is_file():
+        raise HTTPException(status_code=404, detail="找不到已完成的翻譯成品，無法修復。")
+
+    effective_key = api_key.strip() or os.environ.get("GEMINI_API_KEY") or None
+    if engine == "gemini" and not effective_key:
+        raise HTTPException(status_code=400, detail="使用 Gemini AI 修復需要設定 GEMINI_API_KEY。")
+
+    glossary = Glossary.load_json(state.glossary_path) if state.glossary_path.is_file() else None
+    mode_val = TranslationMode(str(state.config_snapshot.get("mode", "zh-tw")))
+    cfg = TranslationConfig(
+        engine="opencc" if engine == "opencc" else "gemini",
+        model=model.strip() or "gemini-3.5-flash-lite",
+        mode=mode_val,
+        api_key=effective_key,
+        custom_glossary=glossary,
+        cache_path=str(CACHE_DB_PATH),
+    )
+    rep = await repair_document_async(
+        state.output_path,
+        output_path=state.output_path,
+        config=cfg,
+        glossary=glossary,
+    )
+    return JSONResponse(rep.model_dump())
+
+
+class _AgentChatRequest(BaseModel):
+    message: str
+    session_id: str = ""
+    model: str = "gemini-4-hydrogen"
+    translation_model: str = "gemini-3.5-flash-lite"
+    api_key: str = ""
+    work_dir: str = ""
+
+
+@app.post("/api/agent/chat")
+async def api_agent_chat(req: _AgentChatRequest) -> JSONResponse:
+    """與自主翻譯出版總編 Agent 進行多輪自然語言對話與工具調度。"""
+    msg = req.message.strip()
+    if not msg:
+        raise HTTPException(status_code=400, detail="請輸入給 Agent 的指令或問題。")
+
+    effective_key = req.api_key.strip() or os.environ.get("GEMINI_API_KEY") or None
+    if not effective_key:
+        raise HTTPException(
+            status_code=400,
+            detail="翻譯總編 Agent 需要 Gemini API 金鑰，請先設定 GEMINI_API_KEY 或於上方金鑰欄位輸入。",
+        )
+
+    sid = req.session_id.strip() or uuid.uuid4().hex[:12]
+    agent = _AGENT_SESSIONS.get(sid)
+    if agent is None:
+        base_dir = Path(req.work_dir).expanduser() if req.work_dir.strip() else Path.cwd()
+        agent = TranslationAgent(
+            model=req.model.strip() or "gemini-4-hydrogen",
+            translation_model=req.translation_model.strip() or "gemini-3.5-flash-lite",
+            api_key=effective_key,
+            base_dir=base_dir,
+            cache_path=str(CACHE_DB_PATH),
+        )
+        _AGENT_SESSIONS[sid] = agent
+
+    try:
+        res = await agent.run(msg)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Agent 執行失敗：{exc}") from exc
+
+    return JSONResponse(
+        {
+            "session_id": sid,
+            "reply": res.reply,
+            "steps_taken": res.steps_taken,
+            "tool_calls": [
+                {
+                    "name": tc["name"],
+                    "arguments": tc["arguments"],
+                    "ok": bool(tc.get("result", {}).get("ok", True)),
+                }
+                for tc in res.tool_calls
+            ],
+            "usage": res.usage.model_dump(),
+        }
     )

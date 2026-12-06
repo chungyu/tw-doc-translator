@@ -84,7 +84,49 @@ tw-translate batch ./sc_books -o ./tw_books --engine opencc
 tw-translate translate book_sc.epub --source-lang "Simplified Chinese" -m gemini-3.5-flash-lite --thinking-level minimal
 ```
 
-### 6. 啟動本機 Web 視覺化介面
+### 6. 全書臺灣正體品質健檢與局部自動修復（不重翻整本書）
+
+```bash
+# 免 API Key 全書健檢（檢查殘留簡體字、大陸用語、漏譯外文、標點與術語一致）
+tw-translate audit book_zh-TW.epub --glossary glossary.json
+
+# 只針對問題段落自動修復（opencc 免金鑰秒修，或 --engine gemini 補譯漏譯外文段）
+tw-translate repair book_zh-TW.epub -o book_zh-TW_fixed.epub --engine opencc
+```
+
+### 7. 自主翻譯總編 Agent（Interactions API Function Calling）
+
+```bash
+# 單次自然語言目標：自動偵測語系、選引擎、翻譯、健檢並局部修復
+tw-translate agent "幫我掃描 ./books，把簡體 EPUB 離線轉成臺灣正體並健檢修復"
+
+# 進入多輪互動式總編對話模式
+tw-translate agent --dir ./books
+```
+
+### 8. 啟動標準 MCP Server（讓 Antigravity / Claude 等外部 Agent 直接呼叫）
+
+```bash
+tw-translate mcp
+```
+
+MCP 用戶端掛載設定範例（`mcp_config.json`）：
+
+```json
+{
+  "mcpServers": {
+    "tw-doc-translator": {
+      "command": "/path/to/.venv/bin/tw-translate",
+      "args": ["mcp"],
+      "env": {
+        "GEMINI_API_KEY": "您的_GEMINI_API_金鑰"
+      }
+    }
+  }
+}
+```
+
+### 9. 啟動本機 Web 視覺化介面（含 Agent 對話助理與一鍵健檢修復）
 
 ```bash
 tw-translate web --port 8765

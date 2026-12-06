@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tw-doc-translator"
-version = "1.0.0"
+version = "1.1.0"
 description = "使用最新 Google GenAI SDK (google-genai >= 3.5.0) 與 Interactions API 將外文文件無損翻譯為道地臺灣正體中文（支援 EPUB / DOCX / ODT / PDF / HTML / Markdown）"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -22,6 +22,7 @@ dependencies = [
     "rich>=13.7.0",
     "python-dotenv>=1.0.0",
     "opencc-python-reimplemented>=0.1.7",
+    "mcp>=1.2.0",
 ]
 
 [project.optional-dependencies]

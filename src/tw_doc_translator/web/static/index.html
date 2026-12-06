@@ -437,6 +437,37 @@
         </table>
       </div>
     </div>
+
+    <!-- 品質健檢與修復結果面板 -->
+    <div class="card" id="auditCard" style="display:none; margin-top:1.25rem;">
+      <h2>
+        <span id="auditTitle">臺灣正體中文品質健檢報告</span>
+        <span style="display:flex; gap:0.5rem; align-items:center;">
+          <button type="button" class="btn-sm emerald" id="repairOpenccBtn" style="display:none;">離線秒修（簡體／大陸用語／標點）</button>
+          <button type="button" class="btn-sm amber" id="repairGeminiBtn" style="display:none;">AI 深度修復（含漏譯外文）</button>
+        </span>
+      </h2>
+      <div id="auditSummary" style="font-size:0.92rem; color:#cbd5e1; margin-bottom:0.65rem;"></div>
+      <div id="auditIssuesWrap"></div>
+    </div>
+
+    <!-- AI 翻譯出版總編 Agent 對話助理 -->
+    <div class="card" style="margin-top:1.25rem;">
+      <h2>
+        <span>4. 自主翻譯總編 Agent 對話助理（Interactions API Function Calling）</span>
+        <button type="button" class="btn-sm" onclick="resetAgentChat()">開新對話</button>
+      </h2>
+      <p style="margin:0 0 0.75rem; font-size:0.84rem; color:var(--muted);">
+        直接以自然語言下達目標（例如：「掃描 ./books 資料夾，把裡面的簡體 EPUB 離線轉成臺灣正體，並幫我做品質健檢與自動修復」），Agent 會自主檢視檔案、決定策略、執行並回報結果。
+      </p>
+      <div id="agentLog" style="max-height:280px; overflow-y:auto; background:rgba(15,23,42,0.55); border:1px solid var(--border); border-radius:12px; padding:0.85rem; margin-bottom:0.75rem; font-size:0.88rem; display:flex; flex-direction:column; gap:0.6rem;">
+        <div style="color:var(--muted);">總編 Agent 已就緒，請輸入您的翻譯或審稿目標。</div>
+      </div>
+      <div style="display:flex; gap:0.6rem; flex-wrap:wrap;">
+        <input type="text" id="agentInput" placeholder="輸入自然語言任務，例如：幫我健檢並修復 ./books/sample_zh-TW.epub……" style="flex:1; min-width:240px;" />
+        <button type="button" class="btn-primary" id="agentSendBtn" style="width:auto; margin-top:0; padding:0.65rem 1.35rem;" onclick="sendAgentMessage()">送出給 Agent</button>
+      </div>
+    </div>
   </div>
 
   <script>
@@ -445,6 +476,7 @@
     let selectedMode = "zh-tw";
     let selectedEngine = "gemini";
     let activeEventSource = null;
+    let agentSessionId = "";
 
     const dropzone = document.getElementById("dropzone");
     const fileInput = document.getElementById("fileInput");
@@ -593,6 +625,131 @@
       }
     }
 
+    async function auditJob(jobId, filename) {
+      showError("");
+      const card = document.getElementById("auditCard");
+      card.style.display = "block";
+      document.getElementById("auditTitle").textContent = `臺灣正體品質健檢：${filename}`;
+      document.getElementById("auditSummary").textContent = "正在掃描全書段落……";
+      document.getElementById("auditIssuesWrap").innerHTML = "";
+      card.scrollIntoView({ behavior: "smooth" });
+      try {
+        const res = await fetch(`/api/jobs/${jobId}/audit`, { method: "POST" });
+        const r = await res.json();
+        if (!res.ok) throw new Error(r.detail || "健檢失敗");
+        renderAuditReport(jobId, filename, r);
+      } catch (err) {
+        showError(err.message);
+      }
+    }
+
+    function renderAuditReport(jobId, filename, r) {
+      document.getElementById("auditSummary").innerHTML =
+        `<strong>品質分數：${Number(r.quality_score).toFixed(2)} / 100</strong> · 總段落 ${r.total_units} · 通過 ${r.clean_units} · 待修段落 ${r.flagged_units}（共 ${r.issue_count} 項）`;
+      const btnOpencc = document.getElementById("repairOpenccBtn");
+      const btnGemini = document.getElementById("repairGeminiBtn");
+      if (r.issue_count > 0) {
+        btnOpencc.style.display = "inline-block";
+        btnGemini.style.display = "inline-block";
+        btnOpencc.onclick = () => repairJob(jobId, filename, "opencc");
+        btnGemini.onclick = () => repairJob(jobId, filename, "gemini");
+      } else {
+        btnOpencc.style.display = "none";
+        btnGemini.style.display = "none";
+      }
+      const wrap = document.getElementById("auditIssuesWrap");
+      if (!r.issues || r.issues.length === 0) {
+        wrap.innerHTML = '<div style="color:#a7f3d0;">全書未檢出簡體殘留、大陸慣用語或疑似漏譯段落！</div>';
+        return;
+      }
+      const rows = r.issues.slice(0, 20).map(i =>
+        `<tr><td><code>${escapeHtml(i.issue_type)}</code></td><td>${escapeHtml(i.detail)}</td><td>${escapeHtml(i.excerpt)}</td></tr>`
+      ).join("");
+      wrap.innerHTML = `<table class="glossary-table"><thead><tr><th>問題類型</th><th>說明</th><th>段落摘錄</th></tr></thead><tbody>${rows}</tbody></table>`;
+    }
+
+    async function repairJob(jobId, filename, engine) {
+      showError("");
+      document.getElementById("auditSummary").textContent = `正在以 ${engine} 局部修復問題段落……`;
+      const fd = new FormData();
+      fd.append("engine", engine);
+      fd.append("model", document.getElementById("modelSelect").value);
+      fd.append("api_key", document.getElementById("apiKeyInput").value);
+      try {
+        const res = await fetch(`/api/jobs/${jobId}/repair`, { method: "POST", body: fd });
+        const rep = await res.json();
+        if (!res.ok) throw new Error(rep.detail || "局部修復失敗");
+        renderAuditReport(jobId, filename, rep.after_report);
+        document.getElementById("auditSummary").innerHTML =
+          `<span style="color:#a7f3d0;">已局部修復 ${rep.repaired_unit_count} 段（分數 ${rep.before_score} → <strong>${rep.after_score}</strong>），可直接重新下載譯檔！</span>`;
+      } catch (err) {
+        showError(err.message);
+      }
+    }
+
+    function appendAgentMsg(role, htmlBody) {
+      const log = document.getElementById("agentLog");
+      const div = document.createElement("div");
+      div.style.padding = "0.55rem 0.75rem";
+      div.style.borderRadius = "10px";
+      div.style.background = role === "user" ? "rgba(99, 102, 241, 0.2)" : "rgba(30, 41, 59, 0.85)";
+      div.style.border = "1px solid var(--border)";
+      div.innerHTML = `<div style="font-size:0.76rem; color:var(--muted); margin-bottom:0.2rem;">${role === "user" ? "您" : "翻譯出版總編 Agent"}</div><div style="white-space:pre-wrap;">${htmlBody}</div>`;
+      log.appendChild(div);
+      log.scrollTop = log.scrollHeight;
+    }
+
+    function resetAgentChat() {
+      agentSessionId = "";
+      document.getElementById("agentLog").innerHTML = '<div style="color:var(--muted);">已開啟新對話，請輸入您的任務目標。</div>';
+    }
+
+    async function sendAgentMessage() {
+      const inp = document.getElementById("agentInput");
+      const btn = document.getElementById("agentSendBtn");
+      const text = inp.value.trim();
+      if (!text) return;
+      showError("");
+      appendAgentMsg("user", escapeHtml(text));
+      inp.value = "";
+      btn.disabled = true;
+      btn.textContent = "Agent 執行中…";
+      try {
+        const res = await fetch("/api/agent/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            message: text,
+            session_id: agentSessionId,
+            model: document.getElementById("modelSelect").value,
+            translation_model: "gemini-3.5-flash-lite",
+            api_key: document.getElementById("apiKeyInput").value,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Agent 執行失敗");
+        agentSessionId = data.session_id;
+        let toolSummary = "";
+        if (data.tool_calls && data.tool_calls.length > 0) {
+          toolSummary = `<div style="font-size:0.78rem; color:#93c5fd; margin-bottom:0.35rem;">已自主呼叫工具：${data.tool_calls.map(t => escapeHtml(t.name)).join(" → ")}</div>`;
+        }
+        appendAgentMsg("assistant", toolSummary + escapeHtml(data.reply));
+        refreshJobs();
+      } catch (err) {
+        appendAgentMsg("assistant", `<span style="color:#fecdd3;">錯誤：${escapeHtml(err.message)}</span>`);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "送出給 Agent";
+      }
+    }
+
+    document.getElementById("agentInput").addEventListener("keydown", e => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        sendAgentMessage();
+      }
+    });
+
     async function refreshJobs() {
       try {
         const res = await fetch("/api/jobs");
@@ -676,6 +833,12 @@
             a.href = `/api/jobs/${j.job_id}/download`;
             a.textContent = "下載譯檔";
             actions.appendChild(a);
+
+            const audBtn = document.createElement("button");
+            audBtn.className = "btn-sm";
+            audBtn.textContent = "品質健檢";
+            audBtn.onclick = () => auditJob(j.job_id, j.filename);
+            actions.appendChild(audBtn);
           }
           if (j.has_glossary) {
             const a = document.createElement("a");
