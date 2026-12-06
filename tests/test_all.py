@@ -76,7 +76,7 @@ class FakeAsyncInteractions:
 
         if self._fail_once_429:
             self._fail_once_429 = False
-            raise RuntimeError("429 RESOURCE_EXHAUSTED: rate limit exceeded")
+            raise RuntimeError("429 RESOURCE_EXHAUSTED: rate limit exceeded, please retry in 0.1s")
 
         schema = (kwargs.get("response_format") or {}).get("schema") or {}
         props = schema.get("properties") or {}
@@ -853,5 +853,54 @@ def test_retry_on_connection_error_and_web_resume(tmp_path: Path, monkeypatch: p
     dl_resp = client.get("/api/jobs/legacy123456/download")
     assert dl_resp.status_code == 200
     assert "【臺譯】" in dl_resp.text
+
+
+def test_global_429_cooldown_gate_pauses_all_workers() -> None:
+    """驗證 429 全域冷卻鎖：任一線程撞 429 時，所有並行線程同步暫停並合併警告訊息。"""
+    import asyncio
+    import time
+    from tw_doc_translator.translator import (
+        GlobalRateLimitGate,
+        _extract_retry_after_seconds,
+        _format_error_detail,
+        _is_rate_limit_error,
+    )
+
+    err_429 = RuntimeError("429 Too Many Requests; retry in 0.25s")
+    assert _is_rate_limit_error(err_429)
+    assert _extract_retry_after_seconds(err_429) == pytest.approx(0.25)
+
+    # 驗證因果鏈格式化不會出現空白
+    try:
+        try:
+            raise RuntimeError("429 Too Many Requests")
+        except RuntimeError as inner:
+            raise TimeoutError() from inner
+    except TimeoutError as wrapped:
+        detail = _format_error_detail(wrapped)
+        assert "TimeoutError" in detail
+        assert "429 Too Many Requests" in detail
+
+    async def _scenario() -> None:
+        notices: list[str] = []
+        gate = GlobalRateLimitGate(base_cooldown=0.25, max_cooldown=1.0, status_callback=notices.append)
+
+        # 模擬 4 個並行線程在同一瞬間撞到 429：應合併為 1 次冷卻通知，不會洗版 4 次
+        await asyncio.gather(*(gate.trigger_429(err_429) for _ in range(4)))
+        assert len(notices) == 1
+        assert "全域冷卻鎖" in notices[0]
+
+        # 所有並行線程呼叫 wait_if_cooling_down() 都必須等到冷卻期滿才放行
+        t0 = time.monotonic()
+        await asyncio.gather(*(gate.wait_if_cooling_down() for _ in range(4)))
+        elapsed = time.monotonic() - t0
+        assert elapsed >= 0.2
+
+        # 成功後應重置連續 429 計數
+        gate.record_success()
+        assert gate._consecutive_429 == 0
+
+    asyncio.run(_scenario())
+
 
 

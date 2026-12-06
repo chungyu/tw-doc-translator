@@ -142,7 +142,29 @@ async def translate_document_async(
             document_info=doc_info,
         )
 
-    translator = GeminiInteractionsTranslator(cfg, client=client)
+    cached_count = 0
+    completed_count = 0
+    glossary_entry_count = 0
+    current_stage: str = "translating"
+
+    def _on_translator_status(msg: str) -> None:
+        _emit(
+            ProgressEvent(
+                stage=current_stage,  # type: ignore[arg-type]
+                current=completed_count,
+                total=total_units,
+                cache_hits=cached_count,
+                glossary_count=glossary_entry_count,
+                usage=usage.model_copy(),
+                message=msg,
+            )
+        )
+
+    translator = GeminiInteractionsTranslator(
+        cfg,
+        client=client,
+        status_callback=_on_translator_status,
+    )
     cache: TranslationCache | None = (
         TranslationCache(cfg.cache_path) if (cfg.use_cache and cfg.cache_path) else None
     )
@@ -152,6 +174,7 @@ async def translate_document_async(
         glossary = Glossary()
         doc_fp = _compute_doc_fingerprint(units)
         if cfg.auto_glossary:
+            current_stage = "extracting_glossary"
             _emit(
                 ProgressEvent(
                     stage="extracting_glossary",
@@ -175,20 +198,21 @@ async def translate_document_async(
             glossary = glossary.merge(cfg.custom_glossary)
 
         glossary_fp = glossary.fingerprint()
+        glossary_entry_count = len(glossary.entries)
+        current_stage = "translating"
         _emit(
             ProgressEvent(
                 stage="translating",
                 current=0,
                 total=total_units,
-                glossary_count=len(glossary.entries),
+                glossary_count=glossary_entry_count,
                 usage=usage.model_copy(),
-                message=f"術語表就緒（{len(glossary.entries)} 筆詞條），準備檢查快取與開始翻譯……",
+                message=f"術語表就緒（{glossary_entry_count} 筆詞條），準備檢查快取與開始翻譯……",
             )
         )
 
         # 3. 查詢 SQLite 快取並對相同原文去重（避免重複呼叫 API）
         translations: dict[str, str] = {}
-        cached_count = 0
         # 相同原文文字 -> 共用的所有 uid 清單
         unique_text_to_uids: dict[str, list[str]] = {}
         representative_units: list[TranslationUnit] = []

@@ -14,10 +14,13 @@ import json
 import logging
 import os
 import random
+import re
+import time
 from collections.abc import Callable
 from typing import Any
 
 from google import genai
+from google.genai import types as genai_types
 from pydantic import BaseModel, Field
 
 from tw_doc_translator.localizer import localize_taiwan_text
@@ -138,19 +141,147 @@ def _extract_usage(interaction: Any) -> TokenUsage:
     )
 
 
+def _format_error_detail(exc: Exception) -> str:
+    """組合例外類型、訊息與因果鏈，避免如 TimeoutError() 印出空白原因。"""
+    parts: list[str] = []
+    cur: BaseException | None = exc
+    visited: set[int] = set()
+    while cur is not None and id(cur) not in visited and len(parts) < 3:
+        visited.add(id(cur))
+        cls_name = type(cur).__name__
+        msg = str(cur).strip()
+        parts.append(f"{cls_name}: {msg}" if msg else cls_name)
+        cur = cur.__cause__ or cur.__context__
+    return " <- ".join(parts)
+
+
+def _is_rate_limit_error(exc: Exception) -> bool:
+    """判斷例外（含因果鏈）是否屬於 HTTP 429 / RESOURCE_EXHAUSTED 速率限制。"""
+    cur: BaseException | None = exc
+    visited: set[int] = set()
+    signals = ("429", "too many requests", "resource_exhausted", "rate limit", "quota")
+    while cur is not None and id(cur) not in visited:
+        visited.add(id(cur))
+        status_code = getattr(cur, "status_code", None) or getattr(cur, "code", None)
+        if status_code == 429:
+            return True
+        cls_name = type(cur).__name__.lower()
+        msg = str(cur).lower()
+        if any(sig in cls_name or sig in msg for sig in signals):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+_RETRY_AFTER_TEXT_RE = re.compile(r"retry\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*s", re.IGNORECASE)
+
+
+def _extract_retry_after_seconds(exc: Exception) -> float | None:
+    """嘗試從回應標頭（Retry-After）或錯誤訊息擷取伺服器建議的等待秒數。"""
+    cur: BaseException | None = exc
+    visited: set[int] = set()
+    while cur is not None and id(cur) not in visited:
+        visited.add(id(cur))
+        resp = getattr(cur, "response", None) or getattr(cur, "raw_response", None)
+        headers = getattr(resp, "headers", None)
+        if headers:
+            ra = headers.get("retry-after") or headers.get("Retry-After")
+            if ra:
+                try:
+                    val = float(ra)
+                    if val > 0:
+                        return min(val, 120.0)
+                except ValueError:
+                    pass
+        m = _RETRY_AFTER_TEXT_RE.search(str(cur))
+        if m:
+            try:
+                val = float(m.group(1))
+                if val > 0:
+                    return min(val, 120.0)
+            except ValueError:
+                pass
+        cur = cur.__cause__ or cur.__context__
+    return None
+
+
+class GlobalRateLimitGate:
+    """429 全域冷卻鎖：只要任一並行線程觸發 429，立即同步暫停所有線程冷卻，避免互相踩踏。"""
+
+    def __init__(
+        self,
+        *,
+        base_cooldown: float = 15.0,
+        max_cooldown: float = 90.0,
+        status_callback: Callable[[str], None] | None = None,
+    ) -> None:
+        self._lock = asyncio.Lock()
+        self._cooldown_until: float = 0.0
+        self._consecutive_429: int = 0
+        self._last_trigger_ts: float = 0.0
+        self._base_cooldown = base_cooldown
+        self._max_cooldown = max_cooldown
+        self._status_callback = status_callback
+
+    async def wait_if_cooling_down(self) -> None:
+        """發送任何 API 請求前檢查是否處於全域冷卻期；若是則等待冷卻結束並微幅錯開。"""
+        while True:
+            remaining = self._cooldown_until - time.monotonic()
+            if remaining <= 0:
+                return
+            # 結束後加上 0.1~0.8 秒隨機錯峰，避免所有並行線程在同一毫秒齊發再度撞 429
+            stagger = random.uniform(0.1, 0.8) if self._base_cooldown >= 1.0 else 0.01
+            await asyncio.sleep(remaining + stagger)
+
+    async def trigger_429(self, exc: Exception) -> float:
+        """觸發全域 429 冷卻，回傳本次需冷卻秒數。短時間內多線程同時撞 429 會自動合併為同一次冷卻。"""
+        async with self._lock:
+            now = time.monotonic()
+            # 若 2 秒內已有其他線程剛啟動冷卻，直接沿用同一次冷卻視窗，不重複累加次數與洗版
+            if self._cooldown_until > now and (now - self._last_trigger_ts) < 2.0:
+                return max(0.0, self._cooldown_until - now)
+
+            self._consecutive_429 += 1
+            self._last_trigger_ts = now
+            suggested = _extract_retry_after_seconds(exc)
+            if suggested is not None:
+                delay = max(0.05, suggested)
+            else:
+                delay = min(
+                    self._max_cooldown,
+                    self._base_cooldown * (1.6 ** (self._consecutive_429 - 1)),
+                )
+            jitter_cap = min(2.0, delay * 0.15)
+            delay = round(delay + random.uniform(0.0, jitter_cap), 2)
+            self._cooldown_until = max(self._cooldown_until, now + delay)
+
+            detail = _format_error_detail(exc)
+            msg = (
+                f"觸發 Gemini API 速率限制（429），已啟動全域冷卻鎖："
+                f"所有並行線程暫停 {delay:.1f} 秒後再續傳（累計第 {self._consecutive_429} 次限流｜{detail}）"
+            )
+            logger.warning(msg)
+            if self._status_callback is not None:
+                self._status_callback(msg)
+            return delay
+
+    def record_success(self) -> None:
+        """成功取得 API 回應後重置連續 429 計數。"""
+        self._consecutive_429 = 0
+
+
 def _is_retryable_error(exc: Exception) -> bool:
     """判斷 API 例外是否屬於可重試的暫時性錯誤（限流 429、伺服器 5xx、網路斷線、逾時等）。"""
+    if _is_rate_limit_error(exc):
+        return True
     # 沿著例外因果鏈檢查常見網路與連線例外類別
     cur: BaseException | None = exc
     visited: set[int] = set()
     retry_signals = (
-        "429",
         "500",
         "502",
         "503",
         "504",
-        "resource_exhausted",
-        "rate limit",
         "unavailable",
         "overloaded",
         "internal",
@@ -187,8 +318,14 @@ class GeminiInteractionsTranslator:
         self,
         config: TranslationConfig,
         client: genai.Client | None = None,
+        status_callback: Callable[[str], None] | None = None,
+        rate_limit_gate: GlobalRateLimitGate | None = None,
     ) -> None:
         self.config = config
+        self._status_callback = status_callback
+        self.rate_limit_gate = rate_limit_gate or GlobalRateLimitGate(
+            status_callback=status_callback,
+        )
         if client is not None:
             self.client = client
         else:
@@ -198,39 +335,61 @@ class GeminiInteractionsTranslator:
                     "找不到 Gemini API 金鑰。請設定環境變數 GEMINI_API_KEY，"
                     "或在設定／指令參數中提供 api_key。"
                 )
-            self.client = genai.Client(api_key=api_key)
+            # 關閉 SDK 內部靜默重試（attempts=1），改由本引擎的 429 全域冷卻鎖統一掌控與回報進度
+            self.client = genai.Client(
+                api_key=api_key,
+                http_options=genai_types.HttpOptions(
+                    retry_options=genai_types.HttpRetryOptions(attempts=1)
+                ),
+            )
 
     def _build_generation_config(self) -> dict[str, Any]:
         gen_cfg: dict[str, Any] = {"temperature": self.config.temperature}
-        if self.config.thinking_level and not self.config.model.lower().startswith("gemma-"):
-            gen_cfg["thinking_level"] = self.config.thinking_level
+        model_l = self.config.model.lower()
+        tl = self.config.thinking_level
+        if tl and not model_l.startswith("gemma-"):
+            # Gemini 4 系列最低支援 low，不支援 minimal，自動降級為 low 避免 400 錯誤
+            if tl == "minimal" and model_l.startswith("gemini-4-"):
+                tl = "low"
+            gen_cfg["thinking_level"] = tl
         return gen_cfg
 
     async def _create_interaction_with_retry(self, **kwargs: Any) -> Any:
-        """透過 `client.aio.interactions.create` 呼叫 Interactions API，附帶硬逾時與指數退避重試。"""
+        """透過 `client.aio.interactions.create` 呼叫 Interactions API，整合 429 全域冷卻鎖與硬逾時重試。"""
         last_exc: Exception | None = None
         req_timeout = float(self.config.request_timeout)
         for attempt in range(self.config.max_retries):
+            # 若目前處於 429 全域冷卻期，所有並行線程一律等待冷卻完畢再發送
+            await self.rate_limit_gate.wait_if_cooling_down()
             try:
                 # 雙重防護：同時交由 SDK timeout 與 asyncio.wait_for 防止 CLOSE-WAIT 永久卡死
-                return await asyncio.wait_for(
+                res = await asyncio.wait_for(
                     self.client.aio.interactions.create(timeout=req_timeout, **kwargs),
                     timeout=req_timeout + 15.0,
                 )
+                self.rate_limit_gate.record_success()
+                return res
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 last_exc = exc
                 if attempt + 1 >= self.config.max_retries or not _is_retryable_error(exc):
                     raise
+
+                if _is_rate_limit_error(exc):
+                    # 啟動全域 429 冷卻鎖，暫停所有並行線程一起冷卻
+                    await self.rate_limit_gate.trigger_429(exc)
+                    continue
+
                 backoff = min(30.0, (1.8 ** attempt) + random.uniform(0.2, 0.8))
-                logger.warning(
-                    "Interactions API 發生暫時性錯誤或逾時（第 %d/%d 次），%.1f 秒後重試：%s",
-                    attempt + 1,
-                    self.config.max_retries,
-                    backoff,
-                    exc,
+                detail = _format_error_detail(exc)
+                msg = (
+                    f"Interactions API 發生暫時性錯誤或逾時（第 {attempt + 1}/{self.config.max_retries} 次），"
+                    f"{backoff:.1f} 秒後重試：{detail}"
                 )
+                logger.warning(msg)
+                if self._status_callback is not None:
+                    self._status_callback(msg)
                 await asyncio.sleep(backoff)
         assert last_exc is not None
         raise last_exc
