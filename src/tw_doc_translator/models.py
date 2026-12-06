@@ -217,7 +217,15 @@ class TokenUsage(BaseModel):
 class TranslationConfig(BaseModel):
     """文件翻譯完整設定參數。"""
 
-    model: str = Field(default="gemini-4-hydrogen", description="使用的 Gemini 模型名稱")
+    engine: Literal["gemini", "opencc"] = Field(
+        default="gemini",
+        description="翻譯引擎：gemini（Google GenAI Interactions API 深度翻譯）或 opencc（離線極速簡體轉臺灣正體，免 API Key）",
+    )
+    opencc_profile: Literal["s2twp", "s2tw", "s2t"] = Field(
+        default="s2twp",
+        description="OpenCC 離線轉換設定：s2twp（簡體→臺灣正體含慣用語，推薦）、s2tw（僅轉臺灣標準字形）、s2t（簡轉繁）",
+    )
+    model: str = Field(default="gemini-4-hydrogen", description="使用的 Gemini 模型名稱（engine=gemini 時生效）")
     mode: TranslationMode = Field(
         default=TranslationMode.ZH_TW,
         description="輸出模式：zh-tw（純臺灣正體中文）或 bilingual（雙語對照）",

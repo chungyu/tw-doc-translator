@@ -71,7 +71,20 @@ tw-translate inspect book.epub
 tw-translate batch ./books_in -o ./books_out --mode zh-tw --recursive
 ```
 
-### 5. 啟動本機 Web 視覺化介面
+### 5. 簡體中文轉臺灣正體中文（支援 AI 精校與免 API Key 離線極速 OpenCC）
+
+```bash
+# 方式 A：離線極速 OpenCC（s2twp，免 API Key、零費用、一本書秒轉完成，完整保留原書排版／圖片／目錄）
+tw-translate s2tw book_sc.epub -o book_tw.epub
+
+# 批次將整個資料夾的簡體中文書離線無損轉臺灣正體
+tw-translate batch ./sc_books -o ./tw_books --engine opencc
+
+# 方式 B：Gemini AI 簡轉臺深度語意在地化（專屬簡轉臺提示詞，處理複雜語境與一簡對多繁）
+tw-translate translate book_sc.epub --source-lang "Simplified Chinese" -m gemini-3.5-flash-lite --thinking-level minimal
+```
+
+### 6. 啟動本機 Web 視覺化介面
 
 ```bash
 tw-translate web --port 8765

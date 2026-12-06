@@ -301,16 +301,39 @@
 
       <!-- 右側：翻譯與在地化設定 -->
       <div class="card">
-        <h2>2. 翻譯模型與臺灣在地化設定</h2>
+        <h2>2. 翻譯引擎與臺灣在地化設定</h2>
+
+        <div class="form-group">
+          <label class="field-label">翻譯引擎</label>
+          <div class="mode-switch">
+            <button type="button" class="mode-btn engine-btn active" data-engine="gemini">
+              <strong>Gemini AI（Interactions API）</strong>
+              <small>外文精譯與簡轉臺語意校訂（需 API Key）</small>
+            </button>
+            <button type="button" class="mode-btn engine-btn" data-engine="opencc">
+              <strong>離線極速 OpenCC（簡轉臺）</strong>
+              <small>免 API Key · 零費用 · 1 秒無損轉換</small>
+            </button>
+          </div>
+        </div>
+
+        <div class="form-group" id="openccProfileGroup" style="display:none;">
+          <label class="field-label" for="openccProfile">OpenCC 離線簡轉臺規則（免 API 金鑰）</label>
+          <select id="openccProfile">
+            <option value="s2twp" selected>s2twp（推薦：簡體 → 臺灣正體＋臺灣慣用詞彙）</option>
+            <option value="s2tw">s2tw（僅轉換為臺灣標準正體字形，不置換詞彙）</option>
+            <option value="s2t">s2t（簡體 → 通用繁體字形）</option>
+          </select>
+        </div>
 
         <div class="form-group">
           <label class="field-label">輸出模式</label>
           <div class="mode-switch">
-            <button type="button" class="mode-btn active" data-mode="zh-tw">
+            <button type="button" class="mode-btn outmode-btn active" data-mode="zh-tw">
               <strong>純臺灣正體中文</strong>
               <small>無損替換內文，閱讀體驗最純淨</small>
             </button>
-            <button type="button" class="mode-btn" data-mode="bilingual">
+            <button type="button" class="mode-btn outmode-btn" data-mode="bilingual">
               <strong>雙語對照（原文＋譯文）</strong>
               <small>逐段或逐頁並陳，適合精讀學習</small>
             </button>
@@ -325,36 +348,39 @@
           </select>
         </div>
 
-        <div class="form-group">
-          <label class="field-label" for="modelSelect">Gemini 模型（Interactions API）</label>
-          <select id="modelSelect"></select>
-        </div>
+        <div id="geminiOptionsBox">
+          <div class="form-group">
+            <label class="field-label" for="modelSelect">Gemini 模型（Interactions API）</label>
+            <select id="modelSelect"></select>
+          </div>
 
-        <div style="display:grid; grid-template-columns:1fr 1fr 0.8fr; gap:0.65rem;">
-          <div class="form-group">
-            <label class="field-label" for="sourceLang">來源語言</label>
-            <select id="sourceLang">
-              <option value="auto">自動偵測（推薦）</option>
-              <option value="English">英文（English）</option>
-              <option value="Japanese">日文（日本語）</option>
-              <option value="Korean">韓文（한국어）</option>
-              <option value="German">德文（Deutsch）</option>
-              <option value="French">法文（Français）</option>
-              <option value="Spanish">西班牙文（Español）</option>
-            </select>
-          </div>
-          <div class="form-group">
-            <label class="field-label" for="thinkingLevel">推理強度（速度）</label>
-            <select id="thinkingLevel">
-              <option value="minimal">極速（minimal）</option>
-              <option value="low" selected>平衡推薦（low）</option>
-              <option value="medium">細緻（medium）</option>
-              <option value="high">深度精譯（high）</option>
-            </select>
-          </div>
-          <div class="form-group">
-            <label class="field-label" for="concurrency">並行數</label>
-            <input type="number" id="concurrency" value="4" min="1" max="16" />
+          <div style="display:grid; grid-template-columns:1fr 1fr 0.8fr; gap:0.65rem;">
+            <div class="form-group">
+              <label class="field-label" for="sourceLang">來源語言</label>
+              <select id="sourceLang">
+                <option value="auto">自動偵測（推薦）</option>
+                <option value="Simplified Chinese">簡體中文（轉臺灣正體＋用語在地化）</option>
+                <option value="English">英文（English）</option>
+                <option value="Japanese">日文（日本語）</option>
+                <option value="Korean">韓文（한국어）</option>
+                <option value="German">德文（Deutsch）</option>
+                <option value="French">法文（Français）</option>
+                <option value="Spanish">西班牙文（Español）</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label class="field-label" for="thinkingLevel">推理強度（速度）</label>
+              <select id="thinkingLevel">
+                <option value="minimal">極速（minimal）</option>
+                <option value="low" selected>平衡推薦（low）</option>
+                <option value="medium">細緻（medium）</option>
+                <option value="high">深度精譯（high）</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label class="field-label" for="concurrency">並行數</label>
+              <input type="number" id="concurrency" value="4" min="1" max="16" />
+            </div>
           </div>
         </div>
 
@@ -414,6 +440,7 @@
     let selectedFile = null;
     let selectedFormat = "";
     let selectedMode = "zh-tw";
+    let selectedEngine = "gemini";
     let activeEventSource = null;
 
     const dropzone = document.getElementById("dropzone");
@@ -659,10 +686,24 @@
     refreshJobs();
     setInterval(refreshJobs, 5000);
 
-    // 模式切換
-    document.querySelectorAll(".mode-btn").forEach(btn => {
+    // 引擎切換（Gemini AI vs 離線極速 OpenCC）
+    document.querySelectorAll(".engine-btn").forEach(btn => {
       btn.addEventListener("click", () => {
-        document.querySelectorAll(".mode-btn").forEach(b => b.classList.remove("active"));
+        document.querySelectorAll(".engine-btn").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        selectedEngine = btn.dataset.engine;
+        const isOpencc = selectedEngine === "opencc";
+        document.getElementById("openccProfileGroup").style.display = isOpencc ? "block" : "none";
+        document.getElementById("geminiOptionsBox").style.display = isOpencc ? "none" : "block";
+        document.getElementById("apiKeyGroup").style.opacity = isOpencc ? "0.45" : "1";
+        startBtn.textContent = isOpencc ? "開始離線極速簡轉臺（免 API Key）" : "開始無損翻譯";
+      });
+    });
+
+    // 輸出模式切換
+    document.querySelectorAll(".outmode-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".outmode-btn").forEach(b => b.classList.remove("active"));
         btn.classList.add("active");
         selectedMode = btn.dataset.mode;
         updatePdfLayoutVisibility();
@@ -717,6 +758,8 @@
 
       const fd = new FormData();
       fd.append("file", selectedFile);
+      fd.append("engine", selectedEngine);
+      fd.append("opencc_profile", document.getElementById("openccProfile").value);
       fd.append("mode", selectedMode);
       fd.append("model", document.getElementById("modelSelect").value);
       fd.append("source_lang", document.getElementById("sourceLang").value);

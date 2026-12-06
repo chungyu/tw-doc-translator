@@ -13,6 +13,7 @@ from google import genai
 from tw_doc_translator.cache import TranslationCache
 from tw_doc_translator.formats import create_adapter
 from tw_doc_translator.localizer import localize_taiwan_text
+from tw_doc_translator.opencc_converter import OpenCCLocalConverter
 from tw_doc_translator.models import (
     DocumentInfo,
     Glossary,
@@ -142,6 +143,57 @@ async def translate_document_async(
             document_info=doc_info,
         )
 
+    # ==================== 離線極速 OpenCC（簡體 → 臺灣正體）分支 ====================
+    if cfg.engine == "opencc":
+        _emit(
+            ProgressEvent(
+                stage="translating",
+                current=0,
+                total=total_units,
+                message=f"正在以離線 OpenCC（{cfg.opencc_profile}）極速轉換為臺灣正體中文（免 API Key）……",
+            )
+        )
+        converter = OpenCCLocalConverter(
+            profile=cfg.opencc_profile,
+            localization=cfg.localization,
+            custom_glossary=cfg.custom_glossary,
+        )
+        translations = await asyncio.to_thread(converter.convert_units, units)
+        _emit(
+            ProgressEvent(
+                stage="rebuilding",
+                current=total_units,
+                total=total_units,
+                message="正在無損重建原始排版、圖片、字型、目錄與內部連結……",
+            )
+        )
+        adapter.apply_translations(translations, cfg.mode, cfg)
+        adapter.save(out_path)
+        elapsed = time.perf_counter() - started
+        _emit(
+            ProgressEvent(
+                stage="completed",
+                current=total_units,
+                total=total_units,
+                message=f"離線簡轉臺完成！耗時 {elapsed:.2f} 秒，輸出至 {out_path.name}",
+            )
+        )
+        return TranslationResult(
+            input_path=str(src_path),
+            output_path=str(out_path),
+            format=doc_info.format,
+            mode=cfg.mode,
+            model=f"opencc:{cfg.opencc_profile}",
+            total_units=total_units,
+            translated_units=len(translations),
+            cached_units=0,
+            glossary=cfg.custom_glossary or Glossary(),
+            usage=usage,
+            elapsed_seconds=elapsed,
+            document_info=doc_info,
+        )
+
+    # ==================== Gemini Interactions API 深度翻譯分支 ====================
     cached_count = 0
     completed_count = 0
     glossary_entry_count = 0

@@ -54,6 +54,8 @@ def _load_dotenv_if_present() -> None:
 
 def _build_config(
     *,
+    engine: Literal["gemini", "opencc"],
+    opencc_profile: Literal["s2twp", "s2tw", "s2t"],
     model: str,
     mode: TranslationMode,
     source_lang: str,
@@ -74,6 +76,8 @@ def _build_config(
 ) -> TranslationConfig:
     custom_glossary = Glossary.load_json(glossary_path) if glossary_path else None
     return TranslationConfig(
+        engine=engine,
+        opencc_profile=opencc_profile,
         model=model,
         mode=mode,
         source_lang=source_lang,
@@ -148,9 +152,11 @@ def cmd_glossary(
 def cmd_translate(
     input_file: Path = typer.Argument(..., exists=True, readable=True, help="來源文件路徑"),
     output: Optional[Path] = typer.Option(None, "-o", "--output", help="輸出檔案路徑（省略則自動命名）"),
+    engine: str = typer.Option("gemini", "--engine", help="翻譯引擎：gemini（AI 深度翻譯）或 opencc（離線極速簡轉臺，免 API Key）"),
+    opencc_profile: str = typer.Option("s2twp", "--opencc-profile", help="OpenCC 規則：s2twp（含臺灣慣用語，推薦）/ s2tw / s2t"),
     mode: TranslationMode = typer.Option(TranslationMode.ZH_TW, "--mode", help="輸出模式：zh-tw 或 bilingual"),
     model: str = typer.Option("gemini-4-hydrogen", "-m", "--model", help="Gemini 模型名稱"),
-    source_lang: str = typer.Option("auto", "--source-lang", help="來源語言（預設 auto 自動偵測）"),
+    source_lang: str = typer.Option("auto", "--source-lang", help="來源語言（auto 自動偵測，或填 Simplified Chinese 啟用簡轉臺專屬精校）"),
     api_key: Optional[str] = typer.Option(None, "--api-key", help="Gemini API 金鑰（省略時讀取 GEMINI_API_KEY）"),
     glossary: Optional[Path] = typer.Option(None, "--glossary", exists=True, help="載入自訂術語表 JSON"),
     export_glossary: Optional[Path] = typer.Option(None, "--export-glossary", help="輸出本次使用的術語表 JSON"),
@@ -167,9 +173,11 @@ def cmd_translate(
     term_safeguard: bool = typer.Option(True, "--term-safeguard/--no-term-safeguard", help="套用臺灣用語安全修正表"),
     normalize_punctuation: bool = typer.Option(True, "--normalize-punctuation/--no-normalize-punctuation", help="規範中文全形標點"),
 ) -> None:
-    """將單份外文文件無損翻譯為道地臺灣正體中文。"""
+    """將單份外文或簡體中文文件無損翻譯／轉換為道地臺灣正體中文。"""
     _load_dotenv_if_present()
     cfg = _build_config(
+        engine=engine,  # type: ignore[arg-type]
+        opencc_profile=opencc_profile,  # type: ignore[arg-type]
         model=model,
         mode=mode,
         source_lang=source_lang,
@@ -235,12 +243,52 @@ def cmd_translate(
     console.print(Panel(summary, title="[bold green]臺灣正體中文無損翻譯完成[/bold green]", border_style="green"))
 
 
+@app.command("s2tw")
+def cmd_s2tw(
+    input_file: Path = typer.Argument(..., exists=True, readable=True, help="簡體中文來源文件路徑"),
+    output: Optional[Path] = typer.Option(None, "-o", "--output", help="輸出檔案路徑（省略則自動加 _zh-TW）"),
+    profile: str = typer.Option("s2twp", "--profile", help="OpenCC 規則：s2twp（含臺灣慣用語，推薦）/ s2tw（僅轉字形）/ s2t"),
+    glossary: Optional[Path] = typer.Option(None, "--glossary", exists=True, help="選填：載入自訂詞彙對照表 JSON"),
+    taiwan_quotes: bool = typer.Option(True, "--taiwan-quotes/--no-taiwan-quotes", help="轉換為臺灣全形「」『』引號"),
+    cjk_spacing: bool = typer.Option(True, "--cjk-spacing/--no-cjk-spacing", help="中英數字混排自動補空格"),
+) -> None:
+    """免 API Key！使用離線 OpenCC（s2twp）秒速將簡體中文文件無損轉為臺灣正體中文。"""
+    custom_glossary = Glossary.load_json(glossary) if glossary else None
+    cfg = TranslationConfig(
+        engine="opencc",
+        opencc_profile=profile,  # type: ignore[arg-type]
+        mode=TranslationMode.ZH_TW,
+        source_lang="Simplified Chinese",
+        custom_glossary=custom_glossary,
+        localization=LocalizationOptions(
+            taiwan_quotes=taiwan_quotes,
+            cjk_latin_spacing=cjk_spacing,
+        ),
+    )
+    out_path = output or default_output_path(input_file, TranslationMode.ZH_TW)
+    result = translate_document(input_file, output_path=out_path, config=cfg)
+    console.print(
+        Panel.fit(
+            f"[bold green]離線簡轉臺完成！[/bold green]\n"
+            f"輸出檔案：{result.output_path}\n"
+            f"使用規則：{result.model}（免 API Key）\n"
+            f"處理段落：{result.total_units:,} 段 · 耗時 {result.elapsed_seconds:.2f} 秒\n"
+            f"保留資源：圖片 {result.document_info.image_count}、字型 {result.document_info.font_count}、目錄 {result.document_info.toc_count}、連結 {result.document_info.link_count}",
+            title="tw-translate s2tw",
+            border_style="green",
+        )
+    )
+
+
 @app.command("batch")
 def cmd_batch(
     input_dir: Path = typer.Argument(..., exists=True, file_okay=False, help="包含待譯文件的資料夾"),
     out_dir: Optional[Path] = typer.Option(None, "-o", "--out-dir", help="輸出資料夾（預設輸出於原檔案同目錄）"),
+    engine: str = typer.Option("gemini", "--engine", help="翻譯引擎：gemini 或 opencc（離線免金鑰簡轉臺）"),
+    opencc_profile: str = typer.Option("s2twp", "--opencc-profile", help="OpenCC 規則（engine=opencc 時生效）"),
     mode: TranslationMode = typer.Option(TranslationMode.ZH_TW, "--mode", help="輸出模式：zh-tw 或 bilingual"),
     model: str = typer.Option("gemini-4-hydrogen", "-m", "--model", help="Gemini 模型名稱"),
+    source_lang: str = typer.Option("auto", "--source-lang", help="來源語言（簡體中文可填 Simplified Chinese）"),
     recursive: bool = typer.Option(False, "-r", "--recursive", help="是否遞迴搜尋子資料夾"),
     concurrency: int = typer.Option(4, "--concurrency", min=1, max=16, help="單檔並行批次數"),
     cache_db: str = typer.Option(".tw_translator_cache.sqlite3", "--cache-db", help="共用快取資料庫路徑"),
@@ -264,10 +312,13 @@ def cmd_batch(
         console.print("[yellow]找不到任何支援格式的待譯文件。[/yellow]")
         raise typer.Exit(code=0)
 
-    console.print(f"[bold cyan]共找到 {len(files)} 份文件，開始批次翻譯……[/bold cyan]")
+    console.print(f"[bold cyan]共找到 {len(files)} 份文件，開始批次處理（引擎：{engine}）……[/bold cyan]")
     cfg = TranslationConfig(
+        engine=engine,  # type: ignore[arg-type]
+        opencc_profile=opencc_profile,  # type: ignore[arg-type]
         model=model,
         mode=mode,
+        source_lang=source_lang,
         concurrency=concurrency,
         cache_path=cache_db,
     )

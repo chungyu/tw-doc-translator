@@ -903,4 +903,80 @@ def test_global_429_cooldown_gate_pauses_all_workers() -> None:
     asyncio.run(_scenario())
 
 
+def test_opencc_offline_s2tw_no_api_key_cli_and_web(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """驗證免 API Key 離線 OpenCC 簡轉臺（核心、EPUB 無損、CLI s2tw、Web UI 與簡體專屬 AI 提示詞）。"""
+    import tw_doc_translator.web.app as web_mod
+    from tw_doc_translator.opencc_converter import OpenCCLocalConverter
+    from tw_doc_translator.translator import (
+        _build_translation_system_instruction,
+        is_simplified_chinese_source,
+    )
+
+    # 確保完全沒有 GEMINI_API_KEY 環境變數也能順利離線轉換
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+
+    # 1. 驗證簡體中文專屬提示詞分派
+    assert is_simplified_chinese_source("Simplified Chinese")
+    assert is_simplified_chinese_source("zh-CN")
+    assert is_simplified_chinese_source("簡體中文")
+    sc_prompt = _build_translation_system_instruction("Simplified Chinese", None)
+    assert "一簡對多繁" in sc_prompt
+    assert "切勿擅自刪減內容" in sc_prompt
+
+    # 2. 驗證 OpenCCLocalConverter 保護標籤、行內碼與 URL，並套用自訂術語表
+    conv = OpenCCLocalConverter(
+        profile="s2twp",
+        custom_glossary=Glossary(entries=[GlossaryEntry(source="智能體", target="代理程式")]),
+    )
+    sample = (
+        '这款“软件”在内存中运行，默认播放视频与<g id="1">智能体文档</g>，'
+        '详见 https://example.com/软件 与 `default_memory` <x id="2"/>。'
+    )
+    out_txt = conv.convert_text(sample)
+    assert "這款「軟體」在記憶體中執行" in out_txt
+    assert "預設播放影片" in out_txt
+    assert '<g id="1">代理程式文件</g>' in out_txt
+    assert "https://example.com/软件" in out_txt
+    assert "`default_memory`" in out_txt
+    assert '<x id="2"/>' in out_txt
+
+    # 3. 驗證 CLI `tw-translate s2tw` 免 API Key 無損轉換簡體 Markdown
+    md_sc = tmp_path / "sc_guide.md"
+    md_sc.write_text(
+        "# 软件与内存指南\n\n点击鼠标打开“默认数据库”并查看 [说明](https://example.com/doc)。\n\n```python\n# 保持代码不改\nprint('软件')\n```\n",
+        encoding="utf-8",
+    )
+    md_tw = tmp_path / "tw_guide.md"
+    runner = CliRunner()
+    cli_res = runner.invoke(cli_app, ["s2tw", str(md_sc), "-o", str(md_tw)])
+    assert cli_res.exit_code == 0, cli_res.output
+    tw_content = md_tw.read_text(encoding="utf-8")
+    assert "軟體與記憶體指南" in tw_content
+    assert "「預設資料庫」" in tw_content
+    assert "(https://example.com/doc)" in tw_content
+    assert "print('软件')" in tw_content  # 程式碼區塊保持原樣
+
+    # 4. 驗證 Web UI 選擇 engine=opencc 時完全不需 API Key 即可轉換並下載
+    monkeypatch.setattr(web_mod, "JOBS_ROOT", tmp_path / "opencc_web_jobs")
+    monkeypatch.setattr(web_mod, "_JOBS", {})
+    monkeypatch.setattr(web_mod, "_SCANNED_ROOT", None)
+
+    client = TestClient(web_app)
+    with md_sc.open("rb") as f:
+        r_job = client.post(
+            "/api/jobs",
+            files={"file": ("sc_guide.md", f, "text/markdown")},
+            data={"engine": "opencc", "opencc_profile": "s2twp", "mode": "zh-tw", "api_key": ""},
+        )
+    assert r_job.status_code == 200, r_job.text
+    job_id = r_job.json()["job_id"]
+    ev_resp = client.get(f"/api/jobs/{job_id}/events")
+    assert '"type": "result"' in ev_resp.text
+    dl = client.get(f"/api/jobs/{job_id}/download")
+    assert dl.status_code == 200
+    assert "軟體與記憶體指南" in dl.text
+
+
+
 

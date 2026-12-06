@@ -349,6 +349,8 @@ async def api_inspect(file: UploadFile = File(...)) -> JSONResponse:
 @app.post("/api/jobs")
 async def api_create_job(
     file: UploadFile = File(...),
+    engine: str = Form("gemini"),
+    opencc_profile: str = Form("s2twp"),
     mode: str = Form("zh-tw"),
     model: str = Form("gemini-4-hydrogen"),
     source_lang: str = Form("auto"),
@@ -365,13 +367,16 @@ async def api_create_job(
     normalize_punctuation: bool = Form(True),
     custom_glossary_json: str = Form(""),
 ) -> JSONResponse:
-    """建立背景翻譯任務並立即回傳 job_id。"""
+    """建立背景翻譯任務並立即回傳 job_id（engine=opencc 時免 API 金鑰）。"""
     _ensure_jobs_loaded()
     fname = _safe_filename(file.filename or "upload.epub")
     try:
         DocumentFormat.from_path(fname)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if engine not in {"gemini", "opencc"}:
+        raise HTTPException(status_code=400, detail=f"不支援的翻譯引擎：{engine}")
 
     try:
         trans_mode = TranslationMode(mode)
@@ -398,10 +403,10 @@ async def api_create_job(
             raise HTTPException(status_code=400, detail=f"自訂術語表 JSON 格式錯誤：{exc}") from exc
 
     effective_key = api_key.strip() or os.environ.get("GEMINI_API_KEY") or None
-    if not effective_key:
+    if engine == "gemini" and not effective_key:
         raise HTTPException(
             status_code=400,
-            detail="尚未設定 GEMINI_API_KEY，請於環境變數設定或在介面中輸入您的 Gemini API 金鑰。",
+            detail="尚未設定 GEMINI_API_KEY，請於環境變數設定、在介面輸入金鑰，或切換為「離線極速 OpenCC（簡轉臺）」免金鑰模式。",
         )
 
     job_id = uuid.uuid4().hex[:12]
@@ -415,11 +420,13 @@ async def api_create_job(
     glossary_path = job_dir / f"{in_path.stem}_glossary.json"
 
     cfg = TranslationConfig(
+        engine=engine,  # type: ignore[arg-type]
+        opencc_profile=opencc_profile if opencc_profile in {"s2twp", "s2tw", "s2t"} else "s2twp",  # type: ignore[arg-type]
         model=model.strip() or "gemini-4-hydrogen",
         mode=trans_mode,
         source_lang=source_lang.strip() or "auto",
         api_key=effective_key,
-        auto_glossary=auto_glossary,
+        auto_glossary=auto_glossary if engine == "gemini" else False,
         custom_glossary=custom_glossary,
         chain_context=chain_context,
         concurrency=max(1, min(16, int(concurrency))),
@@ -436,6 +443,8 @@ async def api_create_job(
     )
 
     cfg_snap = cfg.model_dump(exclude={"api_key"})
+    if engine == "opencc":
+        cfg_snap["model"] = f"opencc:{cfg.opencc_profile}"
     state = _JobState(
         job_id=job_id,
         filename=fname,

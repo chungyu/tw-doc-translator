@@ -88,11 +88,66 @@ _GLOSSARY_SYSTEM_INSTRUCTION = """你是一位資深的臺灣出版界主編與�
 3. 程式碼識別字、API 名稱、常見品牌名（如 Google、Python、GitHub）若臺灣出版習慣保留原文，請維持原文或在 notes 註明。
 4. 嚴格以指定的 JSON Schema 回覆。"""
 
+_SC_TO_TW_GLOSSARY_INSTRUCTION = """你是一位資深的臺灣出版界主編，專精於將中國大陸簡體中文著作在地化校訂為道地的臺灣正體中文出版品。
+請閱讀以下簡體中文文件摘錄，抽取需要全書統一轉換的「大陸用語／專有名詞 → 臺灣標準譯名」對照表（最多 60 筆）：
+1. 優先挑選兩岸譯法或用語明顯不同的人名、地名、作品名、科技／專業詞彙與常用生活用語（例如：軟件→軟體、內存→記憶體、特朗普→川普、新西蘭→紐西蘭等）。
+2. 所有目標詞彙必須符合中華民國教育部與國家教育研究院之臺灣標準用法。
+3. 嚴格以指定的 JSON Schema 回覆。"""
+
+
+def is_simplified_chinese_source(source_lang: str) -> bool:
+    """判斷來源語言設定是否指定為簡體中文。"""
+    norm = (source_lang or "").strip().lower()
+    return norm in {
+        "zh-cn",
+        "zh-hans",
+        "zh_cn",
+        "zh_hans",
+        "simplified chinese",
+        "simplified",
+        "sc",
+        "簡體中文",
+        "简体中文",
+        "簡體",
+        "简体",
+    }
+
+
+def _build_sc_to_tw_system_instruction(glossary: Glossary | None) -> str:
+    """建構「簡體中文 → 臺灣正體中文深度在地化轉寫」專屬系統提示詞。"""
+    parts = [
+        "你是一位資深的臺灣出版界主編與正體中文校訂專家。",
+        "任務：將輸入的**簡體中文**段落精準轉換並在地化為道地的**臺灣正體中文**。",
+        "",
+        "【簡轉臺深度在地化規範】",
+        "1. 忠實保留原作者的行文結構、語氣與完整資訊，**切勿擅自刪減內容或大幅改寫原本已通順的句子**。",
+        "2. 精準轉換正體字形，特別留意「一簡對多繁」的語境辨析（例如：頭髮／發現、皇后／後面、乾杯／幹部／干預、複習／重複／回覆、裡外／公里、麵條／面對、標準／批准、臺灣／講台）。",
+        "3. 將中國大陸用語自然轉為臺灣慣用詞彙（中華民國教育部／國家教育研究院標準）：",
+        "   - 例如：軟體、硬體、記憶體、資料庫、資料結構、演算法、網路、伺服器、用戶端、預設、影片、音訊、",
+        "     資訊、滑鼠、游標、雷射、印表機、資料夾、檔案／文件、專案、品質、水準、互動、回應式、相容、",
+        "     外掛、元件、模組、變數、常數、函式、陣列、字串、位元組、執行緒、程序、除錯、連結、快取、",
+        "     最佳化、正規表示式、物件導向、布林、堆疊、佇列、雜湊、紐西蘭、矽谷、雪梨、川普、歐巴馬。",
+        "4. 標點統一為臺灣全形規範：引號用「」與巢狀『』，書名用《》，篇名用〈〉，刪節號用……，破折號用——。",
+        "5. 原文中的程式碼、指令、網址、英文專有名詞與數學符號請原樣保留。",
+        "",
+        "【行內標記絕對保留規則（極重要）】",
+        "1. 完整保留所有成對的 `<g id=\"N\">` 與 `</g>` 並維持相同 `id`，僅轉換標籤內的文字。",
+        "2. 原封不動保留每一個 `<x id=\"N\"/>`（圖片、註腳、換行、程式碼或錨點），絕不可刪除或修改 `id`。",
+        "3. 嚴格依照指定的 JSON Schema 回傳所有輸入 `id` 的對應轉換結果，不得遺漏任何一筆。",
+    ]
+    if glossary and (glossary.book_title or glossary.style_guide or glossary.entries):
+        parts.append("")
+        parts.append("【全書統一臺灣譯名對照表（務必嚴格遵守）】")
+        parts.append(glossary.to_prompt_text())
+    return "\n".join(parts)
+
 
 def _build_translation_system_instruction(
     source_lang: str,
     glossary: Glossary | None,
 ) -> str:
+    if is_simplified_chinese_source(source_lang):
+        return _build_sc_to_tw_system_instruction(glossary)
     lang_hint = (
         "自動偵測來源外文（英文、日文或其他外文）"
         if source_lang == "auto"
@@ -437,9 +492,14 @@ class GeminiInteractionsTranslator:
         sample_parts.append("[文件內容摘錄]\n" + "\n".join(collected))
         prompt = "\n\n".join(sample_parts)
 
+        glossary_sys = (
+            _SC_TO_TW_GLOSSARY_INSTRUCTION
+            if is_simplified_chinese_source(self.config.source_lang)
+            else _GLOSSARY_SYSTEM_INSTRUCTION
+        )
         interaction = await self._create_interaction_with_retry(
             model=self.config.model,
-            system_instruction=_GLOSSARY_SYSTEM_INSTRUCTION,
+            system_instruction=glossary_sys,
             input=prompt,
             generation_config=self._build_generation_config(),
             response_format={
