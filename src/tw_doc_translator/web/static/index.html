@@ -262,7 +262,10 @@
     <div class="card jobs-card" id="jobsCard" style="display:none;">
       <h2>
         <span>即時翻譯任務監控與斷點續傳</span>
-        <span style="font-size:0.8rem; font-weight:500; color:var(--muted);" id="cacheSummary">SQLite 快取：0 段</span>
+        <span style="display:flex; align-items:center; gap:0.6rem;">
+          <span style="font-size:0.8rem; font-weight:500; color:var(--muted);" id="cacheSummary">SQLite 快取：0 段</span>
+          <button type="button" class="btn-sm rose" id="clearJobsBtn" onclick="clearAllJobs()">清空歷史紀錄</button>
+        </span>
       </h2>
       <div class="job-list" id="jobList"></div>
     </div>
@@ -564,6 +567,32 @@
       }
     }
 
+    async function deleteJob(jobId, filename) {
+      if (!confirm(`確定要刪除「${filename}」這筆任務紀錄與暫存檔嗎？（不會刪除 SQLite 翻譯快取）`)) return;
+      showError("");
+      try {
+        const res = await fetch(`/api/jobs/${jobId}`, { method: "DELETE" });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "刪除失敗");
+        refreshJobs();
+      } catch (err) {
+        showError(err.message);
+      }
+    }
+
+    async function clearAllJobs() {
+      if (!confirm("確定要清空所有非執行中的任務紀錄與暫存檔嗎？（會保留 SQLite 翻譯快取）")) return;
+      showError("");
+      try {
+        const res = await fetch("/api/jobs", { method: "DELETE" });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "清空失敗");
+        refreshJobs();
+      } catch (err) {
+        showError(err.message);
+      }
+    }
+
     async function refreshJobs() {
       try {
         const res = await fetch("/api/jobs");
@@ -654,6 +683,13 @@
             a.href = `/api/jobs/${j.job_id}/glossary`;
             a.textContent = "術語表";
             actions.appendChild(a);
+          }
+          if (j.status !== "running" && j.status !== "queued") {
+            const delBtn = document.createElement("button");
+            delBtn.className = "btn-sm rose";
+            delBtn.textContent = "刪除";
+            delBtn.onclick = () => deleteJob(j.job_id, j.filename);
+            actions.appendChild(delBtn);
           }
           jobList.appendChild(row);
         });

@@ -977,6 +977,26 @@ def test_opencc_offline_s2tw_no_api_key_cli_and_web(tmp_path: Path, monkeypatch:
     assert dl.status_code == 200
     assert "軟體與記憶體指南" in dl.text
 
+    # 5. 驗證單筆刪除與清空歷史紀錄 API
+    del_one = client.delete(f"/api/jobs/{job_id}")
+    assert del_one.status_code == 200
+    assert not (tmp_path / "opencc_web_jobs" / job_id).exists()
+    assert client.get("/api/jobs").json()["jobs"] == []
+
+    # 再建立一筆並測全部清空
+    with md_sc.open("rb") as f:
+        r_job2 = client.post(
+            "/api/jobs",
+            files={"file": ("sc_guide.md", f, "text/markdown")},
+            data={"engine": "opencc", "opencc_profile": "s2twp", "mode": "zh-tw", "api_key": ""},
+        )
+    jid2 = r_job2.json()["job_id"]
+    client.get(f"/api/jobs/{jid2}/events")
+    clear_resp = client.delete("/api/jobs")
+    assert clear_resp.status_code == 200
+    assert clear_resp.json()["deleted_count"] == 1
+    assert client.get("/api/jobs").json()["jobs"] == []
+
 
 def test_epub_malformed_attribute_name_recovery(tmp_path: Path) -> None:
     """驗證 EPUB 內含不合 XML 規範的殘缺屬性（如 opacity:）時能自動容錯並正常翻譯。"""

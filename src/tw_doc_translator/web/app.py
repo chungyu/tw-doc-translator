@@ -525,6 +525,42 @@ async def api_cancel_job(job_id: str) -> JSONResponse:
     return JSONResponse({"job_id": job_id, "status": state.status})
 
 
+def _remove_job_dir(state: _JobState) -> None:
+    """安全刪除單一任務於 JOBS_ROOT 下的專屬資料夾。"""
+    job_dir = state.input_path.parent.resolve()
+    root_resolved = JOBS_ROOT.resolve()
+    if job_dir != root_resolved and root_resolved in job_dir.parents and job_dir.is_dir():
+        shutil.rmtree(job_dir, ignore_errors=True)
+
+
+@app.delete("/api/jobs/{job_id}")
+async def api_delete_job(job_id: str) -> JSONResponse:
+    """刪除單筆非執行中的歷史任務與其上傳／輸出暫存檔（不影響 SQLite 翻譯快取）。"""
+    _ensure_jobs_loaded()
+    state = _JOBS.get(job_id)
+    if state is None:
+        raise HTTPException(status_code=404, detail="找不到指定的翻譯任務。")
+    if state.status in {"queued", "running"}:
+        raise HTTPException(status_code=409, detail="任務仍在執行中，請先按「中止」再刪除。")
+    _JOBS.pop(job_id, None)
+    _remove_job_dir(state)
+    return JSONResponse({"deleted": job_id})
+
+
+@app.delete("/api/jobs")
+async def api_clear_jobs() -> JSONResponse:
+    """一次清空所有非執行中的歷史任務紀錄與暫存檔案（保留執行中任務與 SQLite 快取）。"""
+    _ensure_jobs_loaded()
+    removed: list[str] = []
+    for jid, state in list(_JOBS.items()):
+        if state.status in {"queued", "running"}:
+            continue
+        _JOBS.pop(jid, None)
+        _remove_job_dir(state)
+        removed.append(jid)
+    return JSONResponse({"deleted_count": len(removed), "deleted_ids": removed})
+
+
 @app.get("/api/jobs/{job_id}")
 async def api_job_status(job_id: str) -> JSONResponse:
     """查詢指定任務的目前狀態與完成結果。"""
