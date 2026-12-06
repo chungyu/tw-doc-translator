@@ -69,6 +69,7 @@ class _JobState:
     last_progress: dict[str, Any] | None = None
     result: TranslationResult | None = None
     error: str | None = None
+    task: asyncio.Task[None] | None = None
     subscribers: list[asyncio.Queue[dict[str, Any] | None]] = field(default_factory=list)
 
     def publish(self, payload: dict[str, Any]) -> None:
@@ -270,15 +271,21 @@ def _start_background_job(state: _JobState, cfg: TranslationConfig) -> None:
             state.status = "completed"
             state.publish({"type": "result", "data": result.model_dump()})
             state.save_meta()
+        except asyncio.CancelledError:
+            state.status = "interrupted"
+            state.error = "已由使用者手動中止（已翻譯段落均保留於 SQLite 快取，可隨時續傳）"
+            state.publish({"type": "error", "data": {"message": state.error}})
+            state.save_meta()
         except Exception as exc:
             state.status = "failed"
             state.error = str(exc)
             state.publish({"type": "error", "data": {"message": str(exc)}})
             state.save_meta()
         finally:
+            state.task = None
             state.close_streams()
 
-    asyncio.create_task(_run_job())
+    state.task = asyncio.create_task(_run_job())
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -349,7 +356,7 @@ async def api_create_job(
     auto_glossary: bool = Form(True),
     chain_context: bool = Form(False),
     concurrency: int = Form(4),
-    thinking_level: str = Form(""),
+    thinking_level: str = Form("low"),
     pdf_bilingual_layout: str = Form("interleaved"),
     use_cache: bool = Form(True),
     taiwan_quotes: bool = Form(True),
@@ -449,6 +456,7 @@ async def api_resume_job(
     api_key: str = Form(""),
     model: str = Form(""),
     mode: str = Form(""),
+    thinking_level: str = Form("low"),
     concurrency: int = Form(0),
 ) -> JSONResponse:
     """從 SQLite 快取一鍵斷點續傳先前中斷或失敗的任務，無需重新上傳檔案。"""
@@ -457,7 +465,7 @@ async def api_resume_job(
     if state is None:
         raise HTTPException(status_code=404, detail="找不到指定的翻譯任務。")
     if state.status in {"queued", "running"}:
-        raise HTTPException(status_code=409, detail="該任務目前仍在執行中，無需重複啟動。")
+        raise HTTPException(status_code=409, detail="該任務目前仍在執行中，若需重跑請先按「中止」。")
     if not state.input_path.is_file():
         raise HTTPException(status_code=404, detail="找不到原始上傳檔案，無法續傳。")
 
@@ -473,6 +481,8 @@ async def api_resume_job(
         snap["model"] = model.strip()
     if mode.strip():
         snap["mode"] = mode.strip()
+    if thinking_level.strip():
+        snap["thinking_level"] = thinking_level.strip()
     if concurrency > 0:
         snap["concurrency"] = max(1, min(16, int(concurrency)))
 
@@ -486,6 +496,23 @@ async def api_resume_job(
     state.config_snapshot = cfg.model_dump(exclude={"api_key"})
 
     _start_background_job(state, cfg)
+    return JSONResponse({"job_id": job_id, "status": state.status})
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+async def api_cancel_job(job_id: str) -> JSONResponse:
+    """手動中止執行中的翻譯任務（已翻完段落會安全保留於 SQLite 快取）。"""
+    _ensure_jobs_loaded()
+    state = _JOBS.get(job_id)
+    if state is None:
+        raise HTTPException(status_code=404, detail="找不到指定的翻譯任務。")
+    if state.task is not None and not state.task.done():
+        state.task.cancel()
+        return JSONResponse({"job_id": job_id, "status": "cancelling"})
+    if state.status in {"queued", "running"}:
+        state.status = "interrupted"
+        state.error = "已手動中止，可一鍵斷點續傳。"
+        state.save_meta()
     return JSONResponse({"job_id": job_id, "status": state.status})
 
 

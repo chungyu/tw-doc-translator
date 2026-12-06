@@ -202,23 +202,30 @@ class GeminiInteractionsTranslator:
 
     def _build_generation_config(self) -> dict[str, Any]:
         gen_cfg: dict[str, Any] = {"temperature": self.config.temperature}
-        if self.config.thinking_level:
+        if self.config.thinking_level and not self.config.model.lower().startswith("gemma-"):
             gen_cfg["thinking_level"] = self.config.thinking_level
         return gen_cfg
 
     async def _create_interaction_with_retry(self, **kwargs: Any) -> Any:
-        """透過 `client.aio.interactions.create` 呼叫 Interactions API 並附帶指數退避重試。"""
+        """透過 `client.aio.interactions.create` 呼叫 Interactions API，附帶硬逾時與指數退避重試。"""
         last_exc: Exception | None = None
+        req_timeout = float(self.config.request_timeout)
         for attempt in range(self.config.max_retries):
             try:
-                return await self.client.aio.interactions.create(**kwargs)
+                # 雙重防護：同時交由 SDK timeout 與 asyncio.wait_for 防止 CLOSE-WAIT 永久卡死
+                return await asyncio.wait_for(
+                    self.client.aio.interactions.create(timeout=req_timeout, **kwargs),
+                    timeout=req_timeout + 15.0,
+                )
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 last_exc = exc
                 if attempt + 1 >= self.config.max_retries or not _is_retryable_error(exc):
                     raise
                 backoff = min(30.0, (1.8 ** attempt) + random.uniform(0.2, 0.8))
                 logger.warning(
-                    "Interactions API 發生暫時性錯誤（第 %d/%d 次），%.1f 秒後重試：%s",
+                    "Interactions API 發生暫時性錯誤或逾時（第 %d/%d 次），%.1f 秒後重試：%s",
                     attempt + 1,
                     self.config.max_retries,
                     backoff,
@@ -388,12 +395,26 @@ class GeminiInteractionsTranslator:
         if self.config.chain_context and previous_interaction_id:
             req_kwargs["previous_interaction_id"] = previous_interaction_id
 
-        interaction = await self._create_interaction_with_retry(**req_kwargs)
-        total_usage = _extract_usage(interaction)
-        next_interaction_id = getattr(interaction, "id", None) if self.config.chain_context else None
+        total_usage = TokenUsage()
+        parsed: _BatchTranslationSchema | None = None
+        next_interaction_id: str | None = None
 
-        raw_text = (interaction.output_text or "").strip()
-        parsed = _BatchTranslationSchema.model_validate_json(raw_text)
+        # 若模型偶發輸出不完整 JSON，最多自動重試 2 次，避免整本書中斷
+        for json_attempt in range(3):
+            interaction = await self._create_interaction_with_retry(**req_kwargs)
+            total_usage.add(_extract_usage(interaction))
+            next_interaction_id = getattr(interaction, "id", None) if self.config.chain_context else None
+            raw_text = (interaction.output_text or "").strip()
+            try:
+                parsed = _BatchTranslationSchema.model_validate_json(raw_text)
+                break
+            except Exception as exc:
+                if json_attempt >= 2:
+                    raise
+                logger.warning("批次結構化 JSON 解析失敗（第 %d/3 次），自動重試：%s", json_attempt + 1, exc)
+                await asyncio.sleep(1.0)
+
+        assert parsed is not None
         by_local_id = {item.id: item.translation for item in parsed.items}
 
         results: dict[str, str] = {}

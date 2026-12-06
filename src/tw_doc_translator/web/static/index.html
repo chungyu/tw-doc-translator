@@ -115,6 +115,7 @@
     .btn-sm:hover { filter: brightness(1.12); }
     .btn-sm.emerald { background: rgba(16, 185, 129, 0.22); border-color: rgba(16, 185, 129, 0.45); color: #a7f3d0; }
     .btn-sm.amber { background: rgba(245, 158, 11, 0.22); border-color: rgba(245, 158, 11, 0.45); color: #fde68a; }
+    .btn-sm.rose { background: rgba(244, 63, 94, 0.22); border-color: rgba(244, 63, 94, 0.45); color: #fecdd3; }
     .dropzone {
       border: 2px dashed rgba(129, 140, 248, 0.45);
       border-radius: 14px;
@@ -329,7 +330,7 @@
           <select id="modelSelect"></select>
         </div>
 
-        <div style="display:grid; grid-template-columns:1fr 1fr; gap:0.75rem;">
+        <div style="display:grid; grid-template-columns:1fr 1fr 0.8fr; gap:0.65rem;">
           <div class="form-group">
             <label class="field-label" for="sourceLang">來源語言</label>
             <select id="sourceLang">
@@ -343,7 +344,16 @@
             </select>
           </div>
           <div class="form-group">
-            <label class="field-label" for="concurrency">並行請求數</label>
+            <label class="field-label" for="thinkingLevel">推理強度（速度）</label>
+            <select id="thinkingLevel">
+              <option value="minimal">極速（minimal）</option>
+              <option value="low" selected>平衡推薦（low）</option>
+              <option value="medium">細緻（medium）</option>
+              <option value="high">深度精譯（high）</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label class="field-label" for="concurrency">並行數</label>
             <input type="number" id="concurrency" value="4" min="1" max="16" />
           </div>
         </div>
@@ -501,6 +511,7 @@
       fd.append("api_key", document.getElementById("apiKeyInput").value);
       fd.append("model", document.getElementById("modelSelect").value);
       fd.append("mode", selectedMode);
+      fd.append("thinking_level", document.getElementById("thinkingLevel").value);
       fd.append("concurrency", document.getElementById("concurrency").value);
       try {
         const res = await fetch(`/api/jobs/${jobId}/resume`, { method: "POST", body: fd });
@@ -509,6 +520,18 @@
         refreshJobs();
         attachJobStream(jobId, `續傳：${filename} (${jobId})`);
         document.getElementById("progressCard").scrollIntoView({ behavior: "smooth" });
+      } catch (err) {
+        showError(err.message);
+      }
+    }
+
+    async function cancelJob(jobId) {
+      showError("");
+      try {
+        const res = await fetch(`/api/jobs/${jobId}/cancel`, { method: "POST" });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "中止失敗");
+        refreshJobs();
       } catch (err) {
         showError(err.message);
       }
@@ -577,6 +600,12 @@
             btn.textContent = "檢視即時進度";
             btn.onclick = () => attachJobStream(j.job_id, `${j.filename} (${j.job_id})`);
             actions.appendChild(btn);
+
+            const stopBtn = document.createElement("button");
+            stopBtn.className = "btn-sm rose";
+            stopBtn.textContent = "中止";
+            stopBtn.onclick = () => cancelJob(j.job_id);
+            actions.appendChild(stopBtn);
           }
           if (j.can_resume) {
             const btn = document.createElement("button");
@@ -691,6 +720,7 @@
       fd.append("mode", selectedMode);
       fd.append("model", document.getElementById("modelSelect").value);
       fd.append("source_lang", document.getElementById("sourceLang").value);
+      fd.append("thinking_level", document.getElementById("thinkingLevel").value);
       fd.append("api_key", document.getElementById("apiKeyInput").value);
       fd.append("concurrency", document.getElementById("concurrency").value);
       fd.append("pdf_bilingual_layout", document.getElementById("pdfLayout").value);

@@ -235,16 +235,22 @@ class TranslationConfig(BaseModel):
         description="SQLite 翻譯快取與斷點續傳資料庫路徑",
     )
     use_cache: bool = Field(default=True, description="是否啟用翻譯快取與斷點續傳")
-    batch_max_chars: int = Field(default=3200, ge=400, le=24000, description="單次 API 請求最大字元數")
-    batch_max_units: int = Field(default=24, ge=1, le=80, description="單次 API 請求最大段落數")
+    batch_max_chars: int = Field(default=2200, ge=400, le=24000, description="單次 API 請求最大字元數")
+    batch_max_units: int = Field(default=16, ge=1, le=80, description="單次 API 請求最大段落數")
     concurrency: int = Field(default=4, ge=1, le=16, description="並行翻譯請求數量（非串接上下文模式生效）")
     chain_context: bool = Field(
         default=False,
         description="是否啟用 Interactions API 同章節 previous_interaction_id 串接（維持長段落連貫與伺服器端快取）",
     )
     thinking_level: Literal["minimal", "low", "medium", "high"] | None = Field(
-        default=None,
-        description="選填：設定 Gemini 4 推理強度（thinking_level）",
+        default="low",
+        description="Gemini 4 推理強度（預設 low 兼顧翻譯品質與速度；可設 minimal 極速或 medium/high 精譯）",
+    )
+    request_timeout: float = Field(
+        default=120.0,
+        ge=15.0,
+        le=600.0,
+        description="單次 API 請求硬逾時秒數（避免網路半斷線 CLOSE-WAIT 永久卡死）",
     )
     temperature: float = Field(default=0.2, ge=0.0, le=2.0, description="生成溫度（翻譯建議 0.1~0.3）")
     pdf_bilingual_layout: Literal["interleaved", "side_by_side"] = Field(

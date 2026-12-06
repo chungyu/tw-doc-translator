@@ -157,7 +157,7 @@ def cmd_translate(
     auto_glossary: bool = typer.Option(True, "--auto-glossary/--no-auto-glossary", help="是否自動抽取全書術語表"),
     chain_context: bool = typer.Option(False, "--chain-context", help="啟用 Interactions API 同章節 previous_interaction_id 串接"),
     concurrency: int = typer.Option(4, "--concurrency", min=1, max=16, help="並行翻譯批次數"),
-    thinking_level: Optional[str] = typer.Option(None, "--thinking-level", help="選填推理強度：minimal / low / medium / high"),
+    thinking_level: Optional[str] = typer.Option("low", "--thinking-level", help="推理強度：minimal / low（預設）/ medium / high"),
     temperature: float = typer.Option(0.2, "--temperature", min=0.0, max=2.0, help="生成溫度"),
     pdf_bilingual_layout: str = typer.Option("interleaved", "--pdf-bilingual-layout", help="PDF 雙語排版：interleaved 或 side_by_side"),
     use_cache: bool = typer.Option(True, "--cache/--no-cache", help="是否啟用 SQLite 翻譯快取與斷點續傳"),
