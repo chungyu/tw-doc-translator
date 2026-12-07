@@ -1269,6 +1269,245 @@ def test_agent_automatic_503_model_failover(tmp_path: Path) -> None:
     assert "gemini-3.5-flash-lite" in called_models
 
 
+def test_audit_severity_classification_and_escalation_ladder(tmp_path: Path) -> None:
+    """驗證健檢嚴重度分級（minor vs severe）與模型升級階梯計算邏輯。"""
+    from tw_doc_translator.auditor import audit_document, next_escalation_model
+
+    # 1. 驗證預設階梯：flash-lite -> hydrogen -> neon -> None
+    assert next_escalation_model("gemini-3.5-flash-lite") == "gemini-4-hydrogen"
+    assert next_escalation_model("gemini-4-hydrogen") == "gemini-4-neon"
+    assert next_escalation_model("gemini-4-neon") is None
+    # 自訂階梯覆寫
+    custom_ladder = ["gemini-3.5-flash-lite", "gemini-4-carbon"]
+    assert next_escalation_model("gemini-3.5-flash-lite", custom_ladder) == "gemini-4-carbon"
+    assert next_escalation_model("gemini-4-carbon", custom_ladder) is None
+
+    # 2. 驗證嚴重度分流與 recommended_action
+    g = Glossary(entries=[GlossaryEntry(source="Transformer", target="轉換器")])
+    doc_path = tmp_path / "mixed.md"
+    doc_path.write_text(
+        "# 系統介紹\n\n"
+        "這段僅有輕微大陸用語“軟件”與内存問題。\n\n"
+        "這段出現了未統一的 Transformer 專有名詞。\n\n"
+        "This entire long English sentence was left completely untranslated in the chapter.\n",
+        encoding="utf-8",
+    )
+    rep = audit_document(doc_path, glossary=g, quality_threshold=98.0)
+    assert rep.passed_threshold is False
+    assert rep.recommended_action == "opencc_then_escalate"
+    assert len(rep.minor_uids) == 1
+    assert len(rep.severe_uids) == 2
+    assert rep.summary_by_severity["minor"] >= 2
+    assert rep.summary_by_severity["severe"] == 2
+    assert "系統介紹" in rep.severe_sections
+
+
+def test_audit_driven_escalation_loop_context_and_cache_overwrite(tmp_path: Path) -> None:
+    """驗證完整健檢驅動模型升級閉環：OpenCC 零成本修輕微問題 + 階梯逐階升級 + 上下文注入 + 原快取覆寫。"""
+    import asyncio
+    from tw_doc_translator.auditor import run_audit_escalation_loop_async
+
+    # 原始英文檔與初次初譯檔（模擬初譯使用 gemini-3.5-flash-lite 留有 1 段輕微 + 2 段嚴重問題）
+    orig_md = tmp_path / "book.md"
+    orig_md.write_text(
+        "# Chapter One\n\n"
+        "This is a clean introductory paragraph.\n\n"
+        "Software runs in memory.\n\n"
+        "The Transformer architecture powers modern language models.\n\n"
+        "This entire long English paragraph was accidentally missed during initial translation.\n",
+        encoding="utf-8",
+    )
+    trans_md = tmp_path / "book_zh-TW.md"
+    trans_md.write_text(
+        "# 第一章\n\n"
+        "這是一段乾淨的導論段落。\n\n"
+        "這段有殘留“軟件”與内存。\n\n"
+        "這裡保留了未統一的 Transformer 架構。\n\n"
+        "This entire long English paragraph was accidentally missed during initial translation.\n",
+        encoding="utf-8",
+    )
+
+    glossary = Glossary(entries=[GlossaryEntry(source="Transformer", target="轉換器")])
+    cache_db = tmp_path / "esc_cache.sqlite3"
+    # 預先寫入初譯模型的舊快取，驗證升級重譯後會覆寫原快取
+    cache = TranslationCache(cache_db)
+    g_fp = glossary.fingerprint()
+    orig_p4 = "The Transformer architecture powers modern language models."
+    orig_p5 = "This entire long English paragraph was accidentally missed during initial translation."
+    cache.put_many(
+        [
+            (orig_p4, "這裡保留了未統一的 Transformer 架構。"),
+            (orig_p5, orig_p5),
+        ],
+        model="gemini-3.5-flash-lite",
+        source_lang="English",
+        glossary_fp=g_fp,
+    )
+    cache.close()
+
+    recorded_calls: list[dict[str, Any]] = []
+
+    class _LadderMockClient:
+        async def _create(self, **kwargs: Any) -> Any:
+            recorded_calls.append(kwargs)
+            model = kwargs["model"]
+            inp = str(kwargs["input"])
+            json_start = inp.find("\n[\n")
+            items_in = json.loads(inp[json_start:])
+            items_out = []
+            for item in items_in:
+                txt = item["text"]
+                if model == "gemini-4-hydrogen":
+                    # 第一階升級修復術語表，但刻意仍遺漏最後一段英文以觸發第二階升級至 gemini-4-neon
+                    if "Transformer" in txt:
+                        items_out.append({"id": item["id"], "translation": "轉換器架構驅動現代語言模型。"})
+                    else:
+                        items_out.append({"id": item["id"], "translation": txt})
+                else:
+                    # 頂階 gemini-4-neon 徹底修復殘留漏譯段落
+                    items_out.append({"id": item["id"], "translation": "這整段在初次翻譯時遺漏的英文段落已由高階模型完整補譯。"})
+            usage = SimpleNamespace(total_input_tokens=60, total_output_tokens=40, total_tokens=100, total_cached_tokens=0)
+            return SimpleNamespace(
+                id=f"esc_{len(recorded_calls)}",
+                output_text=json.dumps({"items": items_out}, ensure_ascii=False),
+                usage=usage,
+            )
+
+        def __init__(self) -> None:
+            self.aio = SimpleNamespace(interactions=SimpleNamespace(create=self._create))
+
+    cfg = TranslationConfig(
+        engine="gemini",
+        model="gemini-3.5-flash-lite",
+        source_lang="English",
+        use_cache=True,
+        cache_path=str(cache_db),
+    )
+    summary = asyncio.run(
+        run_audit_escalation_loop_async(
+            trans_md,
+            output_path=trans_md,
+            initial_model="gemini-3.5-flash-lite",
+            source_file_path=orig_md,
+            config=cfg,
+            glossary=glossary,
+            max_unit_escalations=2,
+            client=_LadderMockClient(),  # type: ignore[arg-type]
+        )
+    )
+
+    assert summary.initial_model == "gemini-3.5-flash-lite"
+    assert summary.final_model == "gemini-4-neon"
+    assert summary.opencc_repaired_units == 1
+    assert summary.escalated_repaired_units == 2
+    assert len(summary.escalation_history) == 2
+    assert summary.escalation_history[0].to_model == "gemini-4-hydrogen"
+    assert summary.escalation_history[1].to_model == "gemini-4-neon"
+    assert summary.final_status == "passed"
+    assert summary.final_score == 100.0
+    assert summary.remaining_severe_uids == []
+
+    # 驗證送交升級模型的提示詞包含章節上下文與健檢原因
+    assert "同章節相鄰段落語境參考" in str(recorded_calls[0]["input"])
+    assert "前次初譯未通過健檢原因" in str(recorded_calls[0]["input"])
+
+    # 驗證檔案已無損更新
+    final_txt = trans_md.read_text(encoding="utf-8")
+    assert "「軟體」與記憶體" in final_txt
+    assert "轉換器架構驅動現代語言模型" in final_txt
+    assert "高階模型完整補譯" in final_txt
+
+    # 驗證原模型與升級模型的 SQLite 快取均已覆寫為修正後譯文
+    cache_check = TranslationCache(cache_db)
+    assert cache_check.get(orig_p4, "gemini-3.5-flash-lite", "English", g_fp) == "轉換器架構驅動現代語言模型。"
+    assert cache_check.get(orig_p5, "gemini-3.5-flash-lite", "English", g_fp) == "這整段在初次翻譯時遺漏的英文段落已由高階模型完整補譯。"
+    assert cache_check.get(orig_p5, "gemini-4-neon", "English", g_fp) == "這整段在初次翻譯時遺漏的英文段落已由高階模型完整補譯。"
+    cache_check.close()
+
+
+def test_escalation_max_retry_guardrail_and_agent_closed_loop(tmp_path: Path) -> None:
+    """驗證單段最大重試上限安全防護（避免亂碼陷入無窮迴圈）與 Agent 自主升級工具呼叫。"""
+    import asyncio
+    from tw_doc_translator.agent import TranslationAgent
+    from tw_doc_translator.auditor import run_audit_escalation_loop_async
+
+    # 1. 模擬永遠無法通過健檢的頑固段落，驗證 max_unit_escalations=1 安全防護立即截斷
+    stubborn_md = tmp_path / "stubborn_zh-TW.md"
+    stubborn_md.write_text(
+        "# 標題\n\n"
+        "XQZ9988 Unparseable stubborn foreign protocol string that never translates even on high models.\n",
+        encoding="utf-8",
+    )
+
+    call_counter = 0
+
+    class _AlwaysFailTranslateClient:
+        async def _create(self, **kwargs: Any) -> Any:
+            nonlocal call_counter
+            call_counter += 1
+            inp = str(kwargs["input"])
+            items_in = json.loads(inp[inp.find("\n[\n") :])
+            # 刻意原封不動回傳未譯外文，模擬無法翻譯之內容
+            items_out = [{"id": it["id"], "translation": it["text"]} for it in items_in]
+            usage = SimpleNamespace(total_input_tokens=30, total_output_tokens=20, total_tokens=50, total_cached_tokens=0)
+            return SimpleNamespace(
+                id=f"fail_{call_counter}",
+                output_text=json.dumps({"items": items_out}, ensure_ascii=False),
+                usage=usage,
+            )
+
+        def __init__(self) -> None:
+            self.aio = SimpleNamespace(interactions=SimpleNamespace(create=self._create))
+
+    summary = asyncio.run(
+        run_audit_escalation_loop_async(
+            stubborn_md,
+            output_path=stubborn_md,
+            initial_model="gemini-3.5-flash-lite",
+            config=TranslationConfig(engine="gemini", use_cache=False),
+            max_unit_escalations=1,
+            client=_AlwaysFailTranslateClient(),  # type: ignore[arg-type]
+        )
+    )
+    # 雖然階梯還有兩階（hydrogen 與 neon），但因 max_unit_escalations=1，只允許升級 1 次即停止！
+    assert call_counter == 1
+    assert len(summary.escalation_history) == 1
+    assert summary.escalation_history[0].to_model == "gemini-4-hydrogen"
+    assert len(summary.skipped_max_retry_uids) == 1
+    assert summary.final_status == "needs_review"
+
+    # 2. 驗證 TranslationAgent.repair_file 的單段重試上限護欄同樣生效
+    agent = TranslationAgent(
+        model="gemini-4-hydrogen",
+        translation_model="gemini-3.5-flash-lite",
+        max_unit_escalations=1,
+        base_dir=tmp_path,
+        cache_path=None,
+        client=_AlwaysFailTranslateClient(),  # type: ignore[arg-type]
+    )
+    r1 = asyncio.run(
+        agent._execute_tool(
+            "repair_file",
+            {"file_path": str(stubborn_md), "engine": "gemini", "model": "gemini-4-hydrogen"},
+        )
+    )
+    assert r1["ok"] is True
+    assert r1["repaired_unit_count"] == 1
+
+    # 第二次針對同一頑固段落呼叫 repair_file 必須觸發 guardrail_triggered 並拒絕再燒 Token
+    r2 = asyncio.run(
+        agent._execute_tool(
+            "repair_file",
+            {"file_path": str(stubborn_md), "engine": "gemini", "model": "gemini-4-neon"},
+        )
+    )
+    assert r2["ok"] is True
+    assert r2.get("guardrail_triggered") is True
+    assert r2["repaired_unit_count"] == 0
+    assert len(r2["skipped_max_retry_uids"]) == 1
+
+
+
 
 
 

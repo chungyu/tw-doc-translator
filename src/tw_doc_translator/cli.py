@@ -20,9 +20,15 @@ from rich.progress import (
 from rich.table import Table
 
 from tw_doc_translator.agent import AgentEvent, TranslationAgent
-from tw_doc_translator.auditor import audit_document, detect_document_language, repair_document
+from tw_doc_translator.auditor import (
+    audit_document,
+    detect_document_language,
+    repair_document,
+    run_audit_escalation_loop_async,
+)
 from tw_doc_translator.mcp_server import run_mcp_server
 from tw_doc_translator.models import (
+    DEFAULT_ESCALATION_LADDER,
     DocumentFormat,
     Glossary,
     LocalizationOptions,
@@ -344,29 +350,33 @@ def cmd_audit(
     input_file: Path = typer.Argument(..., exists=True, readable=True, help="欲健檢的譯檔路徑"),
     glossary: Optional[Path] = typer.Option(None, "--glossary", exists=True, help="選填術語表 JSON 以檢查譯名一致性"),
     mode: TranslationMode = typer.Option(TranslationMode.ZH_TW, "--mode", help="譯檔模式：zh-tw 或 bilingual"),
+    threshold: float = typer.Option(98.0, "--threshold", min=0.0, max=100.0, help="品質通過門檻分數"),
     limit: int = typer.Option(25, "--limit", min=1, max=200, help="最多顯示的問題明細筆數"),
 ) -> None:
-    """免 API Key！全面健檢譯檔的臺灣正體中文品質（簡體殘留、大陸用語、疑似漏譯、標點與術語）。"""
+    """免 API Key！全面健檢譯檔的臺灣正體中文品質（區分輕微／嚴重異常與升級建議）。"""
     g = Glossary.load_json(glossary) if glossary else None
-    report = audit_document(input_file, glossary=g, mode=mode, max_issues=limit)
+    report = audit_document(input_file, glossary=g, mode=mode, quality_threshold=threshold, max_issues=limit)
 
-    color = "green" if report.quality_score >= 98 else ("yellow" if report.quality_score >= 90 else "red")
+    color = "green" if report.passed_threshold else ("yellow" if report.quality_score >= 90 else "red")
     console.print(
         Panel.fit(
-            f"[bold {color}]品質分數：{report.quality_score:.2f} / 100[/bold {color}]\n"
-            f"總段落數：{report.total_units:,} · 通過：{report.clean_units:,} · 待修正段落：{report.flagged_units:,}（共 {report.issue_count:,} 項）\n"
-            f"問題分佈：{report.summary_by_type or '無問題'}",
+            f"[bold {color}]品質分數：{report.quality_score:.2f} / 100（門檻 {threshold:.1f} · {'通過' if report.passed_threshold else '未通過'}）[/bold {color}]\n"
+            f"總段落數：{report.total_units:,} · 通過：{report.clean_units:,} · 待修正段落：{report.flagged_units:,}（輕微 {len(report.minor_uids)} 段／嚴重 {len(report.severe_uids)} 段）\n"
+            f"問題分佈：{report.summary_by_type or '無問題'} · 建議動作：[bold]{report.recommended_action}[/bold]",
             title=f"臺灣正體品質健檢：{input_file.name}",
             border_style=color,
         )
     )
     if report.issues:
         tbl = Table(show_header=True, header_style="bold yellow")
+        tbl.add_column("嚴重度", style="bold")
         tbl.add_column("類型", style="bold")
+        tbl.add_column("UID")
         tbl.add_column("說明")
         tbl.add_column("片段摘錄", overflow="fold")
         for iss in report.issues[:limit]:
-            tbl.add_row(iss.issue_type, iss.detail, iss.excerpt)
+            sev_txt = "[red]severe[/red]" if iss.severity == "severe" else "[yellow]minor[/yellow]"
+            tbl.add_row(sev_txt, iss.issue_type, iss.uid, iss.detail, iss.excerpt)
         console.print(tbl)
 
 
@@ -374,27 +384,87 @@ def cmd_audit(
 def cmd_repair(
     input_file: Path = typer.Argument(..., exists=True, readable=True, help="欲修復的譯檔路徑"),
     output: Optional[Path] = typer.Option(None, "-o", "--output", help="輸出檔案路徑（省略則另存 _repaired）"),
-    engine: str = typer.Option("opencc", "--engine", help="修復引擎：opencc（免金鑰快速修正簡體／大陸用語／標點）或 gemini（含 AI 補譯漏譯段）"),
-    model: str = typer.Option("gemini-3.5-flash-lite", "-m", "--model", help="engine=gemini 時使用的模型"),
+    engine: str = typer.Option("opencc", "--engine", help="修復引擎：opencc（免金鑰修輕微問題）或 gemini（AI 局部重譯）"),
+    model: str = typer.Option("gemini-4-hydrogen", "-m", "--model", help="engine=gemini 時使用的模型"),
+    uids: Optional[str] = typer.Option(None, "--uids", help="選填：僅重譯以逗號分隔的特定段落 UID"),
+    source_file: Optional[Path] = typer.Option(None, "--source-file", exists=True, help="選填：原始外文檔案，供重譯與覆寫快取"),
+    escalate: bool = typer.Option(False, "--escalate", help="啟用完整模型升級階梯閉環（OpenCC 清理輕微問題 + 高階模型逐階重譯嚴重問題）"),
+    initial_model: str = typer.Option("gemini-3.5-flash-lite", "--initial-model", help="--escalate 時指定初次翻譯模型"),
+    ladder: Optional[str] = typer.Option(None, "--ladder", help="覆寫模型升級階梯（逗號分隔，預設 gemini-3.5-flash-lite,gemini-4-hydrogen,gemini-4-neon）"),
+    max_unit_escalations: int = typer.Option(2, "--max-unit-escalations", min=1, max=2, help="單段最多升級重譯次數上限（1~2）"),
     glossary: Optional[Path] = typer.Option(None, "--glossary", exists=True, help="選填術語表 JSON"),
     max_units: int = typer.Option(80, "--max-units", min=1, max=500, help="單次最多修復段落數"),
 ) -> None:
-    """只針對品質健檢抓出的問題段落進行局部自動修復（不重翻整本書）。"""
+    """只針對品質健檢抓出的問題段落進行局部自動修復或模型升級閉環重譯（不重翻整本書）。"""
+    import asyncio
+
     _load_dotenv_if_present()
     g = Glossary.load_json(glossary) if glossary else None
+    ladder_list = (
+        [m.strip() for m in ladder.split(",") if m.strip()]
+        if ladder
+        else list(DEFAULT_ESCALATION_LADDER)
+    )
+
+    if escalate:
+        cfg = TranslationConfig(
+            engine="gemini",
+            model=initial_model,
+            custom_glossary=g,
+            escalation_ladder=ladder_list,
+            max_unit_escalations=max_unit_escalations,
+        )
+        with console.status("[bold cyan]正在執行健檢驅動模型升級閉環……"):
+            summary = asyncio.run(
+                run_audit_escalation_loop_async(
+                    input_file,
+                    output_path=output or input_file.with_name(f"{input_file.stem}_repaired{input_file.suffix}"),
+                    initial_model=initial_model,
+                    source_file_path=source_file,
+                    config=cfg,
+                    glossary=g,
+                    ladder=ladder_list,
+                    max_unit_escalations=max_unit_escalations,
+                    max_units_per_round=max_units,
+                )
+            )
+        console.print(
+            Panel.fit(
+                f"[bold green]模型升級閉環完成（狀態：{summary.final_status}）[/bold green]\n"
+                f"輸出檔案：{summary.output_path}\n"
+                f"初次模型：{summary.initial_model} → 最終模型：{summary.final_model}\n"
+                f"健檢問題：共 {summary.issues_found} 項（輕微 {summary.minor_issues_found}／嚴重 {summary.severe_issues_found}）\n"
+                f"修復統計：OpenCC 零成本修復 {summary.opencc_repaired_units} 段 · 升級模型重譯 {summary.escalated_repaired_units} 段\n"
+                f"品質分數：{summary.initial_score:.2f} → [bold green]{summary.final_score:.2f}[/bold green]"
+                + (f"\n達重試上限跳過：{', '.join(summary.skipped_max_retry_uids)}" if summary.skipped_max_retry_uids else ""),
+                title="tw-translate repair --escalate",
+                border_style="green" if summary.final_status == "passed" else "yellow",
+            )
+        )
+        return
+
+    target_uid_list = [u.strip() for u in uids.split(",") if u.strip()] if uids else None
     cfg = TranslationConfig(
         engine="opencc" if engine == "opencc" else "gemini",
         model=model,
         custom_glossary=g,
     )
     with console.status("[bold cyan]正在掃描並局部修復問題段落……"):
-        res = repair_document(input_file, output_path=output, config=cfg, glossary=g, max_units=max_units)
+        res = repair_document(
+            input_file,
+            output_path=output,
+            config=cfg,
+            glossary=g,
+            target_uids=target_uid_list,
+            source_file_path=source_file,
+            max_units=max_units,
+        )
 
     console.print(
         Panel.fit(
             f"[bold green]局部修復完成！[/bold green]\n"
             f"輸出檔案：{res.output_path}\n"
-            f"修復段落：{res.repaired_unit_count:,} 段（引擎：{res.engine_used}）\n"
+            f"修復段落：{res.repaired_unit_count:,} 段（OpenCC {res.opencc_repaired_count}／AI {res.ai_repaired_count} · 引擎：{res.engine_used}）\n"
             f"品質分數：{res.before_score:.2f} → [bold green]{res.after_score:.2f}[/bold green]（問題數 {res.before_issues} → {res.after_issues}）",
             title="tw-translate repair",
             border_style="green",
@@ -406,18 +476,39 @@ def cmd_repair(
 def cmd_agent(
     prompt: Optional[str] = typer.Argument(None, help="自然語言任務指令（省略則進入多輪互動式總編對話模式）"),
     model: str = typer.Option("gemini-4-hydrogen", "-m", "--model", help="總編 Agent 決策模型"),
-    translation_model: str = typer.Option("gemini-3.5-flash-lite", "--translation-model", help="Agent 呼叫翻譯工具時的預設模型"),
+    translation_model: str = typer.Option("gemini-3.5-flash-lite", "--translation-model", help="Agent 初次翻譯的預設模型"),
+    escalation_ladder: Optional[str] = typer.Option(
+        None,
+        "--escalation-ladder",
+        help="覆寫模型升級階梯（逗號分隔，預設 gemini-3.5-flash-lite,gemini-4-hydrogen,gemini-4-neon）",
+    ),
+    max_unit_escalations: int = typer.Option(
+        2,
+        "--max-unit-escalations",
+        min=1,
+        max=2,
+        help="單一段落最多升級重譯次數上限（1~2 次安全防護）",
+    ),
+    quality_threshold: float = typer.Option(98.0, "--quality-threshold", min=0.0, max=100.0, help="品質健檢通過分數門檻"),
     work_dir: Path = typer.Option(Path("."), "--dir", help="Agent 預設工作目錄"),
     api_key: Optional[str] = typer.Option(None, "--api-key", help="Gemini API 金鑰（省略時讀取 GEMINI_API_KEY）"),
     max_steps: int = typer.Option(12, "--max-steps", min=1, max=30, help="單輪最大自主工具步驟數"),
 ) -> None:
-    """啟動基於 Interactions API Function Calling 的自主翻譯總編 Agent。"""
+    """啟動基於 Interactions API Function Calling 的自主翻譯總編 Agent（內建健檢驅動模型升級閉環）。"""
     import asyncio
 
     _load_dotenv_if_present()
+    ladder_list = (
+        [m.strip() for m in escalation_ladder.split(",") if m.strip()]
+        if escalation_ladder
+        else list(DEFAULT_ESCALATION_LADDER)
+    )
     agent = TranslationAgent(
         model=model,
         translation_model=translation_model,
+        escalation_ladder=ladder_list,
+        max_unit_escalations=max_unit_escalations,
+        audit_quality_threshold=quality_threshold,
         api_key=api_key,
         base_dir=work_dir,
         max_steps=max_steps,

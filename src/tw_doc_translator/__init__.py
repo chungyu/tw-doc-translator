@@ -4,15 +4,20 @@ from tw_doc_translator.agent import AgentEvent, AgentRunResult, TranslationAgent
 from tw_doc_translator.auditor import (
     AuditIssue,
     AuditReport,
+    EscalationStepRecord,
+    EscalationSummary,
     LanguageDetectionResult,
     RepairResult,
     audit_document,
     detect_document_language,
+    next_escalation_model,
     repair_document,
     repair_document_async,
+    run_audit_escalation_loop_async,
 )
 from tw_doc_translator.mcp_server import create_mcp_server
 from tw_doc_translator.models import (
+    DEFAULT_ESCALATION_LADDER,
     DocumentFormat,
     DocumentInfo,
     Glossary,
@@ -34,8 +39,11 @@ __all__ = [
     "AgentRunResult",
     "AuditIssue",
     "AuditReport",
+    "DEFAULT_ESCALATION_LADDER",
     "DocumentFormat",
     "DocumentInfo",
+    "EscalationStepRecord",
+    "EscalationSummary",
     "Glossary",
     "GlossaryEntry",
     "LanguageDetectionResult",
@@ -51,8 +59,10 @@ __all__ = [
     "detect_document_language",
     "extract_document_glossary",
     "inspect_document",
+    "next_escalation_model",
     "repair_document",
     "repair_document_async",
+    "run_audit_escalation_loop_async",
     "translate_document",
 ]
 

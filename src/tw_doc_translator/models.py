@@ -73,6 +73,13 @@ RECOMMENDED_MODELS: list[dict[str, str]] = [
     },
 ]
 
+# 健檢不通過時的預設模型升級階梯（由快／省逐階升級至高階語意模型）
+DEFAULT_ESCALATION_LADDER: list[str] = [
+    "gemini-3.5-flash-lite",
+    "gemini-4-hydrogen",
+    "gemini-4-neon",
+]
+
 
 class LocalizationOptions(BaseModel):
     """臺灣正體中文在地化後處理選項。"""
@@ -270,6 +277,22 @@ class TranslationConfig(BaseModel):
         description="EPUB / HTML 雙語對照譯文區塊的 CSS 類別名稱",
     )
     max_retries: int = Field(default=6, ge=1, le=12, description="API 發生暫時性錯誤或網路中斷時的最大重試次數")
+    escalation_ladder: list[str] = Field(
+        default_factory=lambda: list(DEFAULT_ESCALATION_LADDER),
+        description="健檢不通過時的模型升級階梯（預設 gemini-3.5-flash-lite -> gemini-4-hydrogen -> gemini-4-neon）",
+    )
+    max_unit_escalations: int = Field(
+        default=2,
+        ge=1,
+        le=2,
+        description="單一段落最多允許升級模型局部重譯的次數上限（1~2 次，防止無窮迴圈浪費 Token）",
+    )
+    audit_quality_threshold: float = Field(
+        default=98.0,
+        ge=0.0,
+        le=100.0,
+        description="品質健檢通過分數門檻（預設 98.0 分且零嚴重問題）",
+    )
 
 
 class DocumentInfo(BaseModel):

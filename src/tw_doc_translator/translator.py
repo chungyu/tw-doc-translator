@@ -575,6 +575,7 @@ class GeminiInteractionsTranslator:
         units: list[TranslationUnit],
         glossary: Glossary | None = None,
         previous_interaction_id: str | None = None,
+        context_notes: str | None = None,
     ) -> tuple[dict[str, str], TokenUsage, str | None]:
         """翻譯單一批次段落，回傳 `(uid -> 譯文, TokenUsage, interaction_id)`。"""
         if not units:
@@ -593,9 +594,15 @@ class GeminiInteractionsTranslator:
             }
             for idx, unit in enumerate(units)
         ]
+        context_block = (
+            f"【所屬章節上下文與本次重譯重點提醒（僅供語境參考，請勿把上下文納入輸出）】\n{context_notes.strip()}\n\n"
+            if context_notes and context_notes.strip()
+            else ""
+        )
         user_prompt = (
-            "請將以下 JSON 陣列中每一筆項目的 `text` 翻譯成道地臺灣正體中文，"
-            "嚴格保留所有 `<g id=\"N\">...</g>` 與 `<x id=\"N\"/>` 標籤，並依照 JSON Schema 回傳：\n\n"
+            context_block
+            + "請將以下 JSON 陣列中每一筆項目的 `text` 翻譯成道地臺灣正體中文，"
+            + "嚴格保留所有 `<g id=\"N\">...</g>` 與 `<x id=\"N\"/>` 標籤，並依照 JSON Schema 回傳：\n\n"
             + json.dumps(payload_items, ensure_ascii=False, indent=2)
         )
 

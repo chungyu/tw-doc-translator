@@ -18,6 +18,7 @@ from tw_doc_translator.auditor import (
     audit_document,
     detect_document_language,
     repair_document_async,
+    run_audit_escalation_loop_async,
 )
 from tw_doc_translator.models import (
     DocumentFormat,
@@ -184,28 +185,58 @@ def create_mcp_server() -> Any:
     async def audit_and_repair_document(
         file_path: str,
         auto_repair: bool = False,
+        escalate: bool = False,
+        initial_model: str = "gemini-3.5-flash-lite",
+        source_file_path: str = "",
         output_path: str = "",
         repair_engine: str = "opencc",
-        model: str = "gemini-3.5-flash-lite",
+        model: str = "gemini-4-hydrogen",
         glossary_path: str = "",
+        max_unit_escalations: int = 2,
         mode: str = "zh-tw",
     ) -> str:
-        """對譯檔執行全書臺灣正體中文品質健檢；設 auto_repair=True 時自動局部修復問題段落。"""
+        """對譯檔執行全書臺灣正體品質健檢；設 auto_repair=True 可局部修復，設 escalate=True 啟用完整模型升級階梯閉環。"""
         src = Path(file_path).expanduser()
         glossary = Glossary.load_json(Path(glossary_path).expanduser()) if glossary_path.strip() else None
         t_mode = TranslationMode(mode)
-        if not auto_repair:
+        if not auto_repair and not escalate:
             report = await asyncio.to_thread(audit_document, src, glossary=glossary, mode=t_mode)
             return report.model_dump_json(indent=2)
 
         out = Path(output_path).expanduser() if output_path.strip() else src.with_name(f"{src.stem}_repaired{src.suffix}")
+        orig_src = Path(source_file_path).expanduser() if source_file_path.strip() else None
+        if escalate:
+            cfg = TranslationConfig(
+                engine="gemini",
+                model=initial_model,
+                mode=t_mode,
+                custom_glossary=glossary,
+                max_unit_escalations=max(1, min(2, max_unit_escalations)),
+            )
+            summary = await run_audit_escalation_loop_async(
+                src,
+                output_path=out,
+                initial_model=initial_model,
+                source_file_path=orig_src,
+                config=cfg,
+                glossary=glossary,
+                max_unit_escalations=max(1, min(2, max_unit_escalations)),
+            )
+            return summary.model_dump_json(indent=2)
+
         cfg = TranslationConfig(
             engine="opencc" if repair_engine == "opencc" else "gemini",
             model=model,
             mode=t_mode,
             custom_glossary=glossary,
         )
-        rep = await repair_document_async(src, output_path=out, config=cfg, glossary=glossary)
+        rep = await repair_document_async(
+            src,
+            output_path=out,
+            config=cfg,
+            glossary=glossary,
+            source_file_path=orig_src,
+        )
         return rep.model_dump_json(indent=2)
 
     return server
