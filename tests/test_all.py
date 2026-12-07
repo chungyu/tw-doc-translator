@@ -1507,6 +1507,186 @@ def test_escalation_max_retry_guardrail_and_agent_closed_loop(tmp_path: Path) ->
     assert len(r2["skipped_max_retry_uids"]) == 1
 
 
+def test_web_ui_audit_escalate_and_agent_escalation_params(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """驗證 Web UI 的健檢分級、一鍵自動升級閉環 API (/escalate) 與 Agent 升級參數傳遞。"""
+    import tw_doc_translator.web.app as web_mod
+    from tw_doc_translator import auditor as aud_mod
+    from tw_doc_translator.models import GlossaryEntry
+
+    jobs_root = tmp_path / "web_esc_jobs"
+    job_dir = jobs_root / "escjob000001"
+    job_dir.mkdir(parents=True)
+
+    src_md = job_dir / "paper.md"
+    src_md.write_text(
+        "# Chapter One\n\n"
+        "Software uses memory.\n\n"
+        "This entire paragraph was completely untranslated during the first pass.\n",
+        encoding="utf-8",
+    )
+    out_md = job_dir / "paper_zh-TW.md"
+    out_md.write_text(
+        "# 第一章\n\n"
+        "这个软件使用内存。\n\n"
+        "This entire paragraph was completely untranslated during the first pass.\n",
+        encoding="utf-8",
+    )
+    glossary_path = job_dir / "paper_glossary.json"
+    Glossary(entries=[GlossaryEntry(source="Software", target="軟體", category="term")]).save_json(glossary_path)
+
+    state = web_mod._JobState(
+        job_id="escjob000001",
+        filename="paper.md",
+        input_path=src_md,
+        output_path=out_md,
+        glossary_path=glossary_path,
+        status="completed",
+        config_snapshot={"model": "gemini-3.5-flash-lite", "mode": "zh-tw", "source_lang": "English"},
+    )
+    state.save_meta()
+
+    monkeypatch.setattr(web_mod, "JOBS_ROOT", jobs_root)
+    monkeypatch.setattr(web_mod, "CACHE_DB_PATH", tmp_path / "web_esc_cache.sqlite3")
+    monkeypatch.setattr(web_mod, "_JOBS", {"escjob000001": state})
+    monkeypatch.setattr(web_mod, "_SCANNED_ROOT", jobs_root)
+    monkeypatch.setattr(web_mod, "_AGENT_SESSIONS", {})
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    client = TestClient(web_app)
+
+    # 1. 驗證 /api/config 與首頁 HTML 包含升級閉環控制項
+    r_cfg = client.get("/api/config")
+    assert r_cfg.status_code == 200
+    cfg_json = r_cfg.json()
+    assert cfg_json["default_escalation_ladder"] == [
+        "gemini-3.5-flash-lite",
+        "gemini-4-hydrogen",
+        "gemini-4-neon",
+    ]
+    assert cfg_json["default_max_unit_escalations"] == 2
+
+    r_home = client.get("/")
+    assert r_home.status_code == 200
+    assert "escalateRepairBtn" in r_home.text
+    assert "auditEscalationLadder" in r_home.text
+    assert "agentEscalationLadder" in r_home.text
+
+    # 2. 驗證 /api/jobs/{job_id}/audit 回傳分級資訊與建議策略
+    r_aud = client.post("/api/jobs/escjob000001/audit?quality_threshold=98.0")
+    assert r_aud.status_code == 200
+    aud_data = r_aud.json()
+    assert aud_data["initial_model"] == "gemini-3.5-flash-lite"
+    assert len(aud_data["minor_uids"]) == 1
+    assert len(aud_data["severe_uids"]) == 1
+    assert aud_data["recommended_action"] == "opencc_then_escalate"
+
+    # 3. 驗證存在嚴重異常但缺少 API Key 時回傳友善 400 錯誤
+    r_no_key = client.post("/api/jobs/escjob000001/escalate")
+    assert r_no_key.status_code == 400
+    assert "GEMINI_API_KEY" in r_no_key.json()["detail"]
+
+    # 4. 模擬 Gemini 升級重譯並驗證 /api/jobs/{job_id}/escalate 閉環完成
+    class _WebEscalationClient:
+        async def _create(self, **kwargs: Any) -> Any:
+            inp = str(kwargs["input"])
+            items_in = json.loads(inp[inp.find("\n[\n") :])
+            items_out = [{"id": it["id"], "translation": "這整段於初譯漏譯的外文已由高階模型補譯完成。"} for it in items_in]
+            usage = SimpleNamespace(total_input_tokens=40, total_output_tokens=30, total_tokens=70, total_cached_tokens=0)
+            return SimpleNamespace(
+                id="web_esc_1",
+                output_text=json.dumps({"items": items_out}, ensure_ascii=False),
+                usage=usage,
+            )
+
+        def __init__(self) -> None:
+            self.aio = SimpleNamespace(interactions=SimpleNamespace(create=self._create))
+
+    orig_loop = aud_mod.run_audit_escalation_loop_async
+
+    async def _patched_loop(*args: Any, **kwargs: Any) -> Any:
+        kwargs["client"] = _WebEscalationClient()
+        return await orig_loop(*args, **kwargs)
+
+    monkeypatch.setattr(web_mod, "run_audit_escalation_loop_async", _patched_loop)
+
+    r_esc = client.post(
+        "/api/jobs/escjob000001/escalate",
+        data={
+            "api_key": "fake-web-key",
+            "escalation_ladder": "gemini-3.5-flash-lite,gemini-4-hydrogen,gemini-4-neon",
+            "max_unit_escalations": "2",
+            "quality_threshold": "98.0",
+        },
+    )
+    assert r_esc.status_code == 200
+    esc_data = r_esc.json()
+    assert esc_data["initial_model"] == "gemini-3.5-flash-lite"
+    assert esc_data["final_model"] == "gemini-4-hydrogen"
+    assert esc_data["opencc_repaired_units"] == 1
+    assert esc_data["escalated_repaired_units"] == 1
+    assert esc_data["final_status"] == "passed"
+    assert esc_data["final_score"] == 100.0
+    assert esc_data["after_report"]["issue_count"] == 0
+    assert "這個軟體使用記憶體" in out_md.read_text(encoding="utf-8")
+    assert "高階模型補譯完成" in out_md.read_text(encoding="utf-8")
+
+    # 5. 驗證 /api/agent/chat 正確傳遞與動態更新升級閉環設定
+    from tw_doc_translator.agent import AgentRunResult
+    from tw_doc_translator.models import TokenUsage
+
+    async def _fake_agent_run(self: Any, prompt: str) -> AgentRunResult:
+        return AgentRunResult(
+            reply="已完成設定檢查",
+            steps_taken=1,
+            model_used=self.model,
+            usage=TokenUsage(),
+        )
+
+    monkeypatch.setattr(web_mod.TranslationAgent, "run", _fake_agent_run)
+
+    r_chat = client.post(
+        "/api/agent/chat",
+        json={
+            "message": "檢查任務",
+            "model": "gemini-4-hydrogen",
+            "translation_model": "gemini-3.5-flash-lite",
+            "escalation_ladder": "gemini-3.5-flash-lite,gemini-4-neon",
+            "max_unit_escalations": 1,
+            "audit_quality_threshold": 99.0,
+            "api_key": "fake-web-key",
+        },
+    )
+    assert r_chat.status_code == 200
+    chat_data = r_chat.json()
+    assert chat_data["escalation_ladder"] == ["gemini-3.5-flash-lite", "gemini-4-neon"]
+    assert chat_data["max_unit_escalations"] == 1
+    assert chat_data["audit_quality_threshold"] == 99.0
+    sid = chat_data["session_id"]
+
+    # 同一 session 調整參數後應即時生效
+    r_chat2 = client.post(
+        "/api/agent/chat",
+        json={
+            "session_id": sid,
+            "message": "調整參數",
+            "model": "gemini-4-hydrogen",
+            "translation_model": "gemini-4-hydrogen",
+            "escalation_ladder": ["gemini-4-hydrogen", "gemini-4-neon"],
+            "max_unit_escalations": 2,
+            "audit_quality_threshold": 97.5,
+            "api_key": "fake-web-key",
+        },
+    )
+    assert r_chat2.status_code == 200
+    chat_data2 = r_chat2.json()
+    assert chat_data2["escalation_ladder"] == ["gemini-4-hydrogen", "gemini-4-neon"]
+    assert chat_data2["max_unit_escalations"] == 2
+    assert chat_data2["audit_quality_threshold"] == 97.5
+
+
+
 
 
 

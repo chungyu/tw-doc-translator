@@ -29,8 +29,13 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from pydantic import BaseModel
 
 from tw_doc_translator.agent import TranslationAgent
-from tw_doc_translator.auditor import audit_document, repair_document_async
+from tw_doc_translator.auditor import (
+    audit_document,
+    repair_document_async,
+    run_audit_escalation_loop_async,
+)
 from tw_doc_translator.models import (
+    DEFAULT_ESCALATION_LADDER,
     DocumentFormat,
     Glossary,
     LocalizationOptions,
@@ -308,6 +313,9 @@ async def get_server_config() -> JSONResponse:
             "sdk_version": getattr(genai, "__version__", ">=3.5.0"),
             "has_env_api_key": bool(os.environ.get("GEMINI_API_KEY")),
             "default_model": os.environ.get("TW_TRANSLATOR_MODEL", "gemini-4-hydrogen"),
+            "default_escalation_ladder": list(DEFAULT_ESCALATION_LADDER),
+            "default_max_unit_escalations": 2,
+            "default_quality_threshold": 98.0,
             "models": RECOMMENDED_MODELS,
             "supported_extensions": [".epub", ".docx", ".odt", ".pdf", ".html", ".htm", ".md"],
         }
@@ -663,9 +671,23 @@ async def api_download_glossary(job_id: str) -> FileResponse:
     )
 
 
+def _parse_escalation_ladder(raw: list[str] | str | None) -> list[str]:
+    """解析模型升級階梯設定（支援清單或逗號分隔字串）。"""
+    if raw is None:
+        return list(DEFAULT_ESCALATION_LADDER)
+    if isinstance(raw, str):
+        items = [m.strip() for m in raw.split(",") if m.strip()]
+        return items or list(DEFAULT_ESCALATION_LADDER)
+    items = [str(m).strip() for m in raw if str(m).strip()]
+    return items or list(DEFAULT_ESCALATION_LADDER)
+
+
 @app.post("/api/jobs/{job_id}/audit")
-async def api_audit_job(job_id: str) -> JSONResponse:
-    """免 API Key 對已完成譯檔執行全書臺灣正體中文品質健檢。"""
+async def api_audit_job(
+    job_id: str,
+    quality_threshold: float = 98.0,
+) -> JSONResponse:
+    """免 API Key 對已完成譯檔執行全書臺灣正體中文品質健檢（含輕微／嚴重分級）。"""
     _ensure_jobs_loaded()
     state = _JOBS.get(job_id)
     if state is None or state.status != "completed" or not state.output_path.is_file():
@@ -678,8 +700,11 @@ async def api_audit_job(job_id: str) -> JSONResponse:
         glossary=glossary,
         mode=mode_val,
         max_issues=50,
+        quality_threshold=float(quality_threshold),
     )
-    return JSONResponse(report.model_dump())
+    payload = report.model_dump()
+    payload["initial_model"] = str(state.config_snapshot.get("model", "gemini-4-hydrogen"))
+    return JSONResponse(payload)
 
 
 @app.post("/api/jobs/{job_id}/repair")
@@ -701,10 +726,14 @@ async def api_repair_job(
 
     glossary = Glossary.load_json(state.glossary_path) if state.glossary_path.is_file() else None
     mode_val = TranslationMode(str(state.config_snapshot.get("mode", "zh-tw")))
+    target_model = model.strip() or "gemini-3.5-flash-lite"
+    orig_model = str(state.config_snapshot.get("model", ""))
+    overwrite_models = [m for m in [orig_model, target_model] if m and not m.startswith("opencc:")]
     cfg = TranslationConfig(
         engine="opencc" if engine == "opencc" else "gemini",
-        model=model.strip() or "gemini-3.5-flash-lite",
+        model=target_model,
         mode=mode_val,
+        source_lang=str(state.config_snapshot.get("source_lang", "auto")),
         api_key=effective_key,
         custom_glossary=glossary,
         cache_path=str(CACHE_DB_PATH),
@@ -714,8 +743,94 @@ async def api_repair_job(
         output_path=state.output_path,
         config=cfg,
         glossary=glossary,
+        source_file_path=state.input_path if state.input_path.is_file() else None,
+        cache_overwrite_models=overwrite_models or None,
+        include_context=True,
     )
     return JSONResponse(rep.model_dump())
+
+
+@app.post("/api/jobs/{job_id}/escalate")
+async def api_escalate_job(
+    job_id: str,
+    api_key: str = Form(""),
+    initial_model: str = Form(""),
+    escalation_ladder: str = Form(""),
+    max_unit_escalations: int = Form(2),
+    quality_threshold: float = Form(98.0),
+) -> JSONResponse:
+    """執行健檢驅動模型升級閉環（OpenCC 零成本修輕微項 → 嚴重漏譯／術語違反逐階升級模型重譯＋快取覆寫）。"""
+    _ensure_jobs_loaded()
+    state = _JOBS.get(job_id)
+    if state is None or state.status != "completed" or not state.output_path.is_file():
+        raise HTTPException(status_code=404, detail="找不到已完成的翻譯成品，無法執行升級閉環修復。")
+
+    glossary = Glossary.load_json(state.glossary_path) if state.glossary_path.is_file() else None
+    mode_val = TranslationMode(str(state.config_snapshot.get("mode", "zh-tw")))
+    ladder = _parse_escalation_ladder(escalation_ladder)
+    raw_init = initial_model.strip() or str(state.config_snapshot.get("model", "")).strip()
+    if not raw_init or raw_init.startswith("opencc:"):
+        effective_initial_model = ladder[0]
+    else:
+        effective_initial_model = raw_init
+
+    effective_key = api_key.strip() or os.environ.get("GEMINI_API_KEY") or None
+    clamped_retries = max(1, min(2, int(max_unit_escalations)))
+    threshold_val = max(50.0, min(100.0, float(quality_threshold)))
+
+    # 若預先健檢存在嚴重問題（漏譯或違反術語表）且未提供金鑰，提早給出友善錯誤訊息
+    pre_report = await asyncio.to_thread(
+        audit_document,
+        state.output_path,
+        glossary=glossary,
+        mode=mode_val,
+        quality_threshold=threshold_val,
+    )
+    if pre_report.severe_uids and not effective_key:
+        raise HTTPException(
+            status_code=400,
+            detail=f"偵測到 {len(pre_report.severe_uids)} 個嚴重異常段落（漏譯／術語違反），升級高階模型重譯需要設定 GEMINI_API_KEY。",
+        )
+
+    cfg = TranslationConfig(
+        engine="gemini",
+        model=effective_initial_model,
+        mode=mode_val,
+        source_lang=str(state.config_snapshot.get("source_lang", "auto")),
+        api_key=effective_key,
+        custom_glossary=glossary,
+        use_cache=True,
+        cache_path=str(CACHE_DB_PATH),
+        escalation_ladder=ladder,
+        max_unit_escalations=clamped_retries,
+        audit_quality_threshold=threshold_val,
+    )
+
+    try:
+        summary = await run_audit_escalation_loop_async(
+            state.output_path,
+            output_path=state.output_path,
+            source_file_path=state.input_path if state.input_path.is_file() else None,
+            initial_model=effective_initial_model,
+            config=cfg,
+            glossary=glossary,
+            ladder=ladder,
+            max_unit_escalations=clamped_retries,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"升級閉環修復失敗：{exc}") from exc
+
+    after_report = await asyncio.to_thread(
+        audit_document,
+        state.output_path,
+        glossary=glossary,
+        mode=mode_val,
+        max_issues=50,
+        quality_threshold=threshold_val,
+    )
+    payload = summary.model_dump()
+    payload["after_report"] = after_report.model_dump()
+    return JSONResponse(payload)
 
 
 class _AgentChatRequest(BaseModel):
@@ -723,6 +838,9 @@ class _AgentChatRequest(BaseModel):
     session_id: str = ""
     model: str = "gemini-4-hydrogen"
     translation_model: str = "gemini-3.5-flash-lite"
+    escalation_ladder: list[str] | str | None = None
+    max_unit_escalations: int = 2
+    audit_quality_threshold: float = 98.0
     api_key: str = ""
     work_dir: str = ""
 
@@ -743,21 +861,34 @@ async def api_agent_chat(req: _AgentChatRequest) -> JSONResponse:
 
     sid = req.session_id.strip() or uuid.uuid4().hex[:12]
     req_model = req.model.strip() or "gemini-4-hydrogen"
+    req_trans_model = req.translation_model.strip() or "gemini-3.5-flash-lite"
+    ladder = _parse_escalation_ladder(req.escalation_ladder)
+    max_retries = max(1, min(2, int(req.max_unit_escalations)))
+    threshold = max(50.0, min(100.0, float(req.audit_quality_threshold)))
+
     agent = _AGENT_SESSIONS.get(sid)
     if agent is None:
         base_dir = Path(req.work_dir).expanduser() if req.work_dir.strip() else Path.cwd()
         agent = TranslationAgent(
             model=req_model,
-            translation_model=req.translation_model.strip() or "gemini-3.5-flash-lite",
+            translation_model=req_trans_model,
+            escalation_ladder=ladder,
+            max_unit_escalations=max_retries,
+            audit_quality_threshold=threshold,
             api_key=effective_key,
             base_dir=base_dir,
             cache_path=str(CACHE_DB_PATH),
         )
         _AGENT_SESSIONS[sid] = agent
-    elif agent.model != req_model:
-        # 使用者在介面切換模型時即時套用，避免仍沿用先前 503 的舊模型
-        agent.model = req_model
-        agent.previous_interaction_id = None
+    else:
+        if agent.model != req_model:
+            # 使用者在介面切換模型時即時套用，避免仍沿用先前 503 的舊模型
+            agent.model = req_model
+            agent.previous_interaction_id = None
+        agent.translation_model = req_trans_model
+        agent.escalation_ladder = ladder
+        agent.max_unit_escalations = max_retries
+        agent.audit_quality_threshold = threshold
 
     try:
         res = await agent.run(msg)
@@ -768,6 +899,9 @@ async def api_agent_chat(req: _AgentChatRequest) -> JSONResponse:
         {
             "session_id": sid,
             "model_used": res.model_used or agent.model,
+            "escalation_ladder": agent.escalation_ladder,
+            "max_unit_escalations": agent.max_unit_escalations,
+            "audit_quality_threshold": agent.audit_quality_threshold,
             "reply": res.reply,
             "steps_taken": res.steps_taken,
             "tool_calls": [

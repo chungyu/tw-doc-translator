@@ -116,6 +116,68 @@
     .btn-sm.emerald { background: rgba(16, 185, 129, 0.22); border-color: rgba(16, 185, 129, 0.45); color: #a7f3d0; }
     .btn-sm.amber { background: rgba(245, 158, 11, 0.22); border-color: rgba(245, 158, 11, 0.45); color: #fde68a; }
     .btn-sm.rose { background: rgba(244, 63, 94, 0.22); border-color: rgba(244, 63, 94, 0.45); color: #fecdd3; }
+    .btn-sm.indigo { background: linear-gradient(135deg, rgba(99, 102, 241, 0.85), rgba(79, 70, 229, 0.85)); border-color: rgba(129, 140, 248, 0.7); color: #ffffff; }
+    .btn-sm:disabled { opacity: 0.55; cursor: not-allowed; }
+    .sev-badge {
+      display: inline-block;
+      padding: 0.14rem 0.48rem;
+      border-radius: 999px;
+      font-size: 0.74rem;
+      font-weight: 700;
+      white-space: nowrap;
+    }
+    .sev-badge.severe { background: rgba(244, 63, 94, 0.2); border: 1px solid rgba(244, 63, 94, 0.5); color: #fecdd3; }
+    .sev-badge.minor { background: rgba(245, 158, 11, 0.18); border: 1px solid rgba(245, 158, 11, 0.45); color: #fde68a; }
+    .escalation-bar {
+      display: grid;
+      grid-template-columns: 2fr 0.75fr 0.75fr;
+      gap: 0.6rem;
+      padding: 0.75rem 0.9rem;
+      border-radius: 12px;
+      background: rgba(15, 23, 42, 0.55);
+      border: 1px solid var(--border);
+      margin-bottom: 0.85rem;
+    }
+    @media (max-width: 720px) { .escalation-bar { grid-template-columns: 1fr; } }
+    .escalation-bar label { display: block; font-size: 0.76rem; color: var(--muted); margin-bottom: 0.25rem; }
+    .escalation-bar input, .escalation-bar select { padding: 0.42rem 0.6rem; font-size: 0.83rem; }
+    .escalation-summary {
+      display: none;
+      margin-bottom: 0.85rem;
+      padding: 0.85rem 1rem;
+      border-radius: 12px;
+      background: rgba(16, 185, 129, 0.1);
+      border: 1px solid rgba(16, 185, 129, 0.35);
+      font-size: 0.86rem;
+    }
+    .escalation-summary.warn {
+      background: rgba(245, 158, 11, 0.12);
+      border-color: rgba(245, 158, 11, 0.42);
+    }
+    .escalation-summary ul { margin: 0.45rem 0 0; padding-left: 1.2rem; color: #cbd5e1; }
+    details.agent-settings {
+      margin-bottom: 0.75rem;
+      border-radius: 12px;
+      background: rgba(15, 23, 42, 0.5);
+      border: 1px solid var(--border);
+      padding: 0.55rem 0.85rem;
+    }
+    details.agent-settings summary {
+      cursor: pointer;
+      font-size: 0.83rem;
+      font-weight: 600;
+      color: #c7d2fe;
+      user-select: none;
+    }
+    .agent-settings-grid {
+      display: grid;
+      grid-template-columns: 1.1fr 1.8fr 0.75fr 0.75fr;
+      gap: 0.6rem;
+      margin-top: 0.65rem;
+    }
+    @media (max-width: 780px) { .agent-settings-grid { grid-template-columns: 1fr 1fr; } }
+    .agent-settings-grid label { display: block; font-size: 0.75rem; color: var(--muted); margin-bottom: 0.22rem; }
+    .agent-settings-grid input, .agent-settings-grid select { padding: 0.4rem 0.6rem; font-size: 0.82rem; }
     .dropzone {
       border: 2px dashed rgba(129, 140, 248, 0.45);
       border-radius: 14px;
@@ -442,12 +504,31 @@
     <div class="card" id="auditCard" style="display:none; margin-top:1.25rem;">
       <h2>
         <span id="auditTitle">臺灣正體中文品質健檢報告</span>
-        <span style="display:flex; gap:0.5rem; align-items:center;">
-          <button type="button" class="btn-sm emerald" id="repairOpenccBtn" style="display:none;">離線秒修（簡體／大陸用語／標點）</button>
-          <button type="button" class="btn-sm amber" id="repairGeminiBtn" style="display:none;">AI 深度修復（含漏譯外文）</button>
+        <span style="display:flex; gap:0.45rem; align-items:center; flex-wrap:wrap;">
+          <button type="button" class="btn-sm indigo" id="escalateRepairBtn" style="display:none;">一鍵自動升級閉環修復（OpenCC＋模型階梯）</button>
+          <button type="button" class="btn-sm emerald" id="repairOpenccBtn" style="display:none;">離線秒修（輕微項）</button>
+          <button type="button" class="btn-sm amber" id="repairGeminiBtn" style="display:none;">AI 深度修復（目前模型）</button>
         </span>
       </h2>
+      <div class="escalation-bar" id="auditEscalationBar" style="display:none;">
+        <div>
+          <label for="auditEscalationLadder">模型升級階梯（逗號分隔，由低階至高階）</label>
+          <input type="text" id="auditEscalationLadder" value="gemini-3.5-flash-lite,gemini-4-hydrogen,gemini-4-neon" />
+        </div>
+        <div>
+          <label for="auditMaxRetries">單段重試上限（防無窮迴圈）</label>
+          <select id="auditMaxRetries">
+            <option value="1">最多升級 1 次</option>
+            <option value="2" selected>最多升級 2 次</option>
+          </select>
+        </div>
+        <div>
+          <label for="auditQualityThreshold">品質及格門檻分數</label>
+          <input type="number" id="auditQualityThreshold" value="98" min="50" max="100" step="0.5" />
+        </div>
+      </div>
       <div id="auditSummary" style="font-size:0.92rem; color:#cbd5e1; margin-bottom:0.65rem;"></div>
+      <div class="escalation-summary" id="escalationSummaryBox"></div>
       <div id="auditIssuesWrap"></div>
     </div>
 
@@ -458,13 +539,37 @@
         <button type="button" class="btn-sm" onclick="resetAgentChat()">開新對話</button>
       </h2>
       <p style="margin:0 0 0.75rem; font-size:0.84rem; color:var(--muted);">
-        直接以自然語言下達目標（例如：「掃描 ./books 資料夾，把裡面的簡體 EPUB 離線轉成臺灣正體，並幫我做品質健檢與自動修復」），Agent 會自主檢視檔案、決定策略、執行並回報結果。
+        直接以自然語言下達目標（例如：「翻譯 ./books/sample.epub 成臺灣正體中文，完成全書健檢並針對漏譯段落自動升級模型重譯」），Agent 會自主執行初譯 → 健檢分級 → OpenCC 秒修 → 高階模型局部重譯並回報摘要。
       </p>
+      <details class="agent-settings">
+        <summary>升級閉環與安全防護設定（初譯模型／升級階梯／單段重試上限／品質門檻）</summary>
+        <div class="agent-settings-grid">
+          <div>
+            <label for="agentTransModel">初譯模型（首次全書翻譯）</label>
+            <select id="agentTransModel"></select>
+          </div>
+          <div>
+            <label for="agentEscalationLadder">模型升級階梯（逗號分隔）</label>
+            <input type="text" id="agentEscalationLadder" value="gemini-3.5-flash-lite,gemini-4-hydrogen,gemini-4-neon" />
+          </div>
+          <div>
+            <label for="agentMaxRetries">單段重試上限</label>
+            <select id="agentMaxRetries">
+              <option value="1">最多 1 次</option>
+              <option value="2" selected>最多 2 次</option>
+            </select>
+          </div>
+          <div>
+            <label for="agentQualityThreshold">健檢及格門檻</label>
+            <input type="number" id="agentQualityThreshold" value="98" min="50" max="100" step="0.5" />
+          </div>
+        </div>
+      </details>
       <div id="agentLog" style="max-height:280px; overflow-y:auto; background:rgba(15,23,42,0.55); border:1px solid var(--border); border-radius:12px; padding:0.85rem; margin-bottom:0.75rem; font-size:0.88rem; display:flex; flex-direction:column; gap:0.6rem;">
         <div style="color:var(--muted);">總編 Agent 已就緒，請輸入您的翻譯或審稿目標。</div>
       </div>
       <div style="display:flex; gap:0.6rem; flex-wrap:wrap;">
-        <input type="text" id="agentInput" placeholder="輸入自然語言任務，例如：幫我健檢並修復 ./books/sample_zh-TW.epub……" style="flex:1; min-width:240px;" />
+        <input type="text" id="agentInput" placeholder="輸入自然語言任務，例如：幫我健檢並自動升級修復 ./books/sample_zh-TW.epub……" style="flex:1; min-width:240px;" />
         <button type="button" class="btn-primary" id="agentSendBtn" style="width:auto; margin-top:0; padding:0.65rem 1.35rem;" onclick="sendAgentMessage()">送出給 Agent</button>
       </div>
     </div>
@@ -631,10 +736,12 @@
       card.style.display = "block";
       document.getElementById("auditTitle").textContent = `臺灣正體品質健檢：${filename}`;
       document.getElementById("auditSummary").textContent = "正在掃描全書段落……";
+      document.getElementById("escalationSummaryBox").style.display = "none";
       document.getElementById("auditIssuesWrap").innerHTML = "";
       card.scrollIntoView({ behavior: "smooth" });
       try {
-        const res = await fetch(`/api/jobs/${jobId}/audit`, { method: "POST" });
+        const threshold = document.getElementById("auditQualityThreshold").value || "98";
+        const res = await fetch(`/api/jobs/${jobId}/audit?quality_threshold=${encodeURIComponent(threshold)}`, { method: "POST" });
         const r = await res.json();
         if (!res.ok) throw new Error(r.detail || "健檢失敗");
         renderAuditReport(jobId, filename, r);
@@ -644,32 +751,69 @@
     }
 
     function renderAuditReport(jobId, filename, r) {
+      const minorCount = (r.summary_by_severity && r.summary_by_severity.minor) ?? (r.minor_uids ? r.minor_uids.length : 0);
+      const severeCount = (r.summary_by_severity && r.summary_by_severity.severe) ?? (r.severe_uids ? r.severe_uids.length : 0);
+      const actionMap = {
+        pass: "已達標，無需修復",
+        opencc_repair: "建議先以 OpenCC 零成本秒修輕微項目",
+        escalate_model: "偵測到嚴重漏譯／術語異常，建議升級模型局部重譯",
+        opencc_then_escalate: "建議執行自動閉環：先 OpenCC 秒修輕微項，再升級模型重譯嚴重段",
+      };
+      const actionText = actionMap[r.recommended_action] || r.recommended_action || "";
+      const passTag = r.passed_threshold
+        ? `<span class="pill ok" style="padding:0.1rem 0.5rem; font-size:0.75rem;">通過門檻 ≥ ${Number(r.quality_threshold ?? 98).toFixed(1)}</span>`
+        : `<span class="pill warn" style="padding:0.1rem 0.5rem; font-size:0.75rem;">未達門檻（目標 ${Number(r.quality_threshold ?? 98).toFixed(1)}）</span>`;
+
       document.getElementById("auditSummary").innerHTML =
-        `<strong>品質分數：${Number(r.quality_score).toFixed(2)} / 100</strong> · 總段落 ${r.total_units} · 通過 ${r.clean_units} · 待修段落 ${r.flagged_units}（共 ${r.issue_count} 項）`;
+        `<strong>品質分數：${Number(r.quality_score).toFixed(2)} / 100</strong> ${passTag} · 總段落 ${r.total_units} · 通過 ${r.clean_units} · 待修 ${r.flagged_units} 段` +
+        `（<span style="color:#fde68a;">輕微 ${minorCount} 項</span> ／ <span style="color:#fecdd3;">嚴重 ${severeCount} 項</span>）` +
+        (actionText ? `<div style="margin-top:0.25rem; font-size:0.83rem; color:#93c5fd;">建議策略：${escapeHtml(actionText)}</div>` : "");
+
+      const btnEscalate = document.getElementById("escalateRepairBtn");
       const btnOpencc = document.getElementById("repairOpenccBtn");
       const btnGemini = document.getElementById("repairGeminiBtn");
+      const escBar = document.getElementById("auditEscalationBar");
       if (r.issue_count > 0) {
+        escBar.style.display = "grid";
+        btnEscalate.style.display = "inline-block";
         btnOpencc.style.display = "inline-block";
         btnGemini.style.display = "inline-block";
+        btnEscalate.onclick = () => escalateJob(jobId, filename, r.initial_model || "");
         btnOpencc.onclick = () => repairJob(jobId, filename, "opencc");
         btnGemini.onclick = () => repairJob(jobId, filename, "gemini");
       } else {
+        escBar.style.display = "none";
+        btnEscalate.style.display = "none";
         btnOpencc.style.display = "none";
         btnGemini.style.display = "none";
       }
       const wrap = document.getElementById("auditIssuesWrap");
       if (!r.issues || r.issues.length === 0) {
-        wrap.innerHTML = '<div style="color:#a7f3d0;">全書未檢出簡體殘留、大陸慣用語或疑似漏譯段落！</div>';
+        wrap.innerHTML = '<div style="color:#a7f3d0;">全書未檢出簡體殘留、大陸慣用語、術語違反或疑似漏譯段落！</div>';
         return;
       }
-      const rows = r.issues.slice(0, 20).map(i =>
-        `<tr><td><code>${escapeHtml(i.issue_type)}</code></td><td>${escapeHtml(i.detail)}</td><td>${escapeHtml(i.excerpt)}</td></tr>`
-      ).join("");
-      wrap.innerHTML = `<table class="glossary-table"><thead><tr><th>問題類型</th><th>說明</th><th>段落摘錄</th></tr></thead><tbody>${rows}</tbody></table>`;
+      const rows = r.issues.slice(0, 30).map(i => {
+        const isSevere = i.severity === "severe";
+        const sevHtml = isSevere
+          ? '<span class="sev-badge severe">嚴重</span>'
+          : '<span class="sev-badge minor">輕微</span>';
+        const loc = [i.section, i.uid].filter(Boolean).join(" · ");
+        return `<tr><td>${sevHtml}</td><td><code>${escapeHtml(i.issue_type)}</code></td><td style="font-size:0.78rem; color:var(--muted);">${escapeHtml(loc)}</td><td>${escapeHtml(i.detail)}</td><td>${escapeHtml(i.excerpt)}</td></tr>`;
+      }).join("");
+      wrap.innerHTML = `<table class="glossary-table"><thead><tr><th>嚴重度</th><th>問題類型</th><th>章節／段落 ID</th><th>說明</th><th>段落摘錄</th></tr></thead><tbody>${rows}</tbody></table>`;
+    }
+
+    function setAuditButtonsDisabled(disabled) {
+      ["escalateRepairBtn", "repairOpenccBtn", "repairGeminiBtn"].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.disabled = disabled;
+      });
     }
 
     async function repairJob(jobId, filename, engine) {
       showError("");
+      setAuditButtonsDisabled(true);
+      document.getElementById("escalationSummaryBox").style.display = "none";
       document.getElementById("auditSummary").textContent = `正在以 ${engine} 局部修復問題段落……`;
       const fd = new FormData();
       fd.append("engine", engine);
@@ -684,6 +828,63 @@
           `<span style="color:#a7f3d0;">已局部修復 ${rep.repaired_unit_count} 段（分數 ${rep.before_score} → <strong>${rep.after_score}</strong>），可直接重新下載譯檔！</span>`;
       } catch (err) {
         showError(err.message);
+      } finally {
+        setAuditButtonsDisabled(false);
+      }
+    }
+
+    async function escalateJob(jobId, filename, initialModel) {
+      showError("");
+      setAuditButtonsDisabled(true);
+      const escBox = document.getElementById("escalationSummaryBox");
+      escBox.style.display = "none";
+      document.getElementById("auditSummary").textContent = "正在執行自動分級修復閉環（OpenCC 輕微項秒修 → 嚴重段落逐階升級模型局部重譯＋快取覆寫）……";
+
+      const fd = new FormData();
+      fd.append("api_key", document.getElementById("apiKeyInput").value);
+      fd.append("initial_model", initialModel || "");
+      fd.append("escalation_ladder", document.getElementById("auditEscalationLadder").value);
+      fd.append("max_unit_escalations", document.getElementById("auditMaxRetries").value);
+      fd.append("quality_threshold", document.getElementById("auditQualityThreshold").value);
+
+      try {
+        const res = await fetch(`/api/jobs/${jobId}/escalate`, { method: "POST", body: fd });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "自動升級閉環修復失敗");
+
+        if (data.after_report) {
+          renderAuditReport(jobId, filename, data.after_report);
+        }
+
+        const passed = data.final_status === "passed";
+        escBox.className = passed ? "escalation-summary" : "escalation-summary warn";
+        const statusLabel = passed ? "✅ 已達標通過（可直接重新下載譯檔）" : "⚠️ 已達安全重試上限或最高階模型，建議人工複核剩餘段落";
+        const skipped = (data.skipped_max_retry_uids || []).length;
+        const steps = data.escalation_history || [];
+        let stepsHtml = "";
+        if (steps.length > 0) {
+          const items = steps.map(s =>
+            `<li><code>${escapeHtml(s.from_model)}</code> → <code>${escapeHtml(s.to_model)}</code>：局部重譯 ${s.repaired_count} 段（分數 ${Number(s.before_score).toFixed(2)} → ${Number(s.after_score).toFixed(2)}，剩餘嚴重項 ${s.remaining_severe_count} 段）</li>`
+          ).join("");
+          stepsHtml = `<ul>${items}</ul>`;
+        }
+        escBox.innerHTML =
+          `<div><strong>升級閉環執行摘要：${statusLabel}</strong></div>` +
+          `<div style="margin-top:0.3rem; color:#e2e8f0;">` +
+          `初譯模型 <code>${escapeHtml(data.initial_model)}</code> → 最終模型 <code>${escapeHtml(data.final_model)}</code> · ` +
+          `分數 <strong>${Number(data.initial_score).toFixed(2)} → ${Number(data.final_score).toFixed(2)}</strong> · ` +
+          `初檢異常 ${data.initial_issue_count} 項（輕微 ${data.initial_minor_count}／嚴重 ${data.initial_severe_count}） · ` +
+          `OpenCC 自動修復 <strong>${data.opencc_repaired_units}</strong> 段 · ` +
+          `高階模型升級重譯 <strong>${data.escalated_repaired_units}</strong> 段` +
+          (skipped > 0 ? ` · <span style="color:#fde68a;">安全護欄跳過 ${skipped} 段（達單段上限 ${data.max_unit_escalations} 次）</span>` : "") +
+          `</div>` +
+          stepsHtml;
+        escBox.style.display = "block";
+        refreshJobs();
+      } catch (err) {
+        showError(err.message);
+      } finally {
+        setAuditButtonsDisabled(false);
       }
     }
 
@@ -722,7 +923,10 @@
             message: text,
             session_id: agentSessionId,
             model: document.getElementById("modelSelect").value,
-            translation_model: "gemini-3.5-flash-lite",
+            translation_model: document.getElementById("agentTransModel").value || "gemini-3.5-flash-lite",
+            escalation_ladder: document.getElementById("agentEscalationLadder").value,
+            max_unit_escalations: Number(document.getElementById("agentMaxRetries").value || 2),
+            audit_quality_threshold: Number(document.getElementById("agentQualityThreshold").value || 98),
             api_key: document.getElementById("apiKeyInput").value,
           }),
         });
@@ -876,13 +1080,34 @@
         kp.classList.add("warn");
       }
       const sel = document.getElementById("modelSelect");
+      const agentTransSel = document.getElementById("agentTransModel");
       cfg.models.forEach(m => {
         const opt = document.createElement("option");
         opt.value = m.id;
         opt.textContent = m.label;
         if (m.id === cfg.default_model) opt.selected = true;
         sel.appendChild(opt);
+
+        const opt2 = document.createElement("option");
+        opt2.value = m.id;
+        opt2.textContent = m.label;
+        if (m.id === "gemini-3.5-flash-lite") opt2.selected = true;
+        agentTransSel.appendChild(opt2);
       });
+
+      if (Array.isArray(cfg.default_escalation_ladder) && cfg.default_escalation_ladder.length > 0) {
+        const ladderStr = cfg.default_escalation_ladder.join(",");
+        document.getElementById("auditEscalationLadder").value = ladderStr;
+        document.getElementById("agentEscalationLadder").value = ladderStr;
+      }
+      if (cfg.default_max_unit_escalations) {
+        document.getElementById("auditMaxRetries").value = String(cfg.default_max_unit_escalations);
+        document.getElementById("agentMaxRetries").value = String(cfg.default_max_unit_escalations);
+      }
+      if (cfg.default_quality_threshold) {
+        document.getElementById("auditQualityThreshold").value = String(cfg.default_quality_threshold);
+        document.getElementById("agentQualityThreshold").value = String(cfg.default_quality_threshold);
+      }
     });
 
     refreshJobs();
